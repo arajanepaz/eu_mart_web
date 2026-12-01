@@ -411,6 +411,42 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     // This in-memory pass is cheap and adds no Firestore reads.
     final searchText = _normalizeSearchText(normalized);
 
+    // Recognize only approved Coke aliases and common Coke typing mistakes.
+    // Match real Coke/Coca-Cola catalog products before fuzzy scoring so
+    // unrelated items (such as ice cream cones) cannot enter the results.
+    // Other regular and AI searches retain their existing behavior.
+    if (const <String>{
+      'cok',
+      'cokk',
+      'cokke',
+      'cokee',
+      'cokeee',
+      'coke',
+      'coca',
+      'coca cola',
+      'cocacola',
+    }.contains(searchText)) {
+      final matches = _activeProducts
+          .where((product) {
+            final data = product.data();
+            final name = _normalizeSearchText(data['productName']);
+            final brand = _normalizeSearchText(data['brand']);
+            final compactName = name.replaceAll(' ', '');
+            final compactBrand = brand.replaceAll(' ', '');
+            return _containsSearchPhrase(name, 'coke') ||
+                _containsSearchPhrase(name, 'coca cola') ||
+                _containsSearchPhrase(brand, 'coke') ||
+                _containsSearchPhrase(brand, 'coca cola') ||
+                compactName.startsWith('cocacola') ||
+                compactBrand == 'cocacola';
+          })
+          .take(_maxVisibleProducts)
+          .toList();
+      if (!mounted || generation != _searchGeneration) return;
+      setState(() => _visibleProducts = matches);
+      return;
+    }
+
     // Whole-category requests for basic grocery ingredients must not be
     // answered using word occurrence alone. "sugar" is a product type,
     // whereas "no sugar" on a drink and "sugar" in a perfume name are not.
@@ -425,6 +461,101 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
           .toList();
       if (!mounted || generation != _searchGeneration) return;
       setState(() => _visibleProducts = matches);
+      return;
+    }
+
+    // General catalog-driven matching for single-word product lookups.
+    // A configured alias belongs only to its actual product record(s), never
+    // to an unrelated product merely resembling the typed word.
+    // Keep category/ingredient searches on their existing dedicated paths.
+    final isSpecificSingleWord =
+        searchText.length >= 3 &&
+        !searchText.contains(' ') &&
+        _requestedCategory(searchText) == null;
+    if (isSpecificSingleWord) {
+      final exactAliasMatches = _activeProducts
+          .where((product) {
+            return _catalogProductAliases(product.data()).contains(searchText);
+          })
+          .take(_maxVisibleProducts)
+          .toList();
+      if (exactAliasMatches.isNotEmpty) {
+        if (!mounted || generation != _searchGeneration) return;
+        setState(() => _visibleProducts = exactAliasMatches);
+        return;
+      }
+
+      // Exact product/brand words are preferred over incomplete prefixes.
+      final exactWordMatches = _activeProducts
+          .where((product) {
+            final data = product.data();
+            final words = _catalogProductWords(data);
+            return words.contains(searchText);
+          })
+          .take(_maxVisibleProducts)
+          .toList();
+      if (exactWordMatches.isNotEmpty) {
+        if (!mounted || generation != _searchGeneration) return;
+        setState(() => _visibleProducts = exactWordMatches);
+        return;
+      }
+
+      // A typed prefix must actually start a catalog name/brand word or a
+      // configured alias; do not pull in arbitrary fuzzy matches.
+      final prefixMatches = _activeProducts
+          .where((product) {
+            final data = product.data();
+            return _catalogProductWords(
+                  data,
+                ).any((word) => word.startsWith(searchText)) ||
+                _catalogProductAliases(
+                  data,
+                ).any((alias) => alias.startsWith(searchText));
+          })
+          .take(_maxVisibleProducts)
+          .toList();
+      if (prefixMatches.isNotEmpty) {
+        if (!mounted || generation != _searchGeneration) return;
+        setState(() => _visibleProducts = prefixMatches);
+        return;
+      }
+
+      // Accept a typo only when exactly one catalog word is the closest
+      // plausible correction. Never guess across multiple distinct words.
+      final nearWords = <String>{};
+      if (searchText.length >= 4) {
+        for (final product in _activeProducts) {
+          final data = product.data();
+          for (final word in {
+            ..._catalogProductWords(data),
+            ..._catalogProductAliases(data),
+          }) {
+            if (word.length < 4 || word.contains(' ')) continue;
+            if (!word.startsWith(searchText.substring(0, 3))) continue;
+            if (_levenshteinDistance(word, searchText) == 1) {
+              nearWords.add(word);
+            }
+          }
+        }
+      }
+      if (nearWords.length == 1) {
+        final correctedWord = nearWords.single;
+        final typoMatches = _activeProducts
+            .where((product) {
+              final data = product.data();
+              return _catalogProductWords(data).contains(correctedWord) ||
+                  _catalogProductAliases(data).contains(correctedWord);
+            })
+            .take(_maxVisibleProducts)
+            .toList();
+        if (!mounted || generation != _searchGeneration) return;
+        setState(() => _visibleProducts = typoMatches);
+        return;
+      }
+
+      // No credible specific match: show no products instead of unrelated ones.
+      if (!mounted || generation != _searchGeneration) return;
+      setState(() => _visibleProducts = []);
       return;
     }
 
@@ -1457,6 +1588,40 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     }
 
     return 0;
+  }
+
+  // Aliases are read from each product record, not inferred from other SKUs.
+  // Supports stored lists and comma/semicolon/newline-separated text.
+  Set<String> _catalogProductAliases(Map<String, dynamic> data) {
+    final aliases = <String>{};
+    for (final key in ['aliases', 'searchAliases']) {
+      final raw = data[key];
+      if (raw is Iterable) {
+        for (final item in raw) {
+          final alias = _normalizeSearchText(item);
+          if (alias.isNotEmpty) aliases.add(alias);
+        }
+      } else if (raw is String) {
+        for (final item in raw.split(RegExp(r'[,;\n]+'))) {
+          final alias = _normalizeSearchText(item);
+          if (alias.isNotEmpty) aliases.add(alias);
+        }
+      }
+    }
+    return aliases;
+  }
+
+  // Match whole normalized words from the actual catalog name and brand.
+  Set<String> _catalogProductWords(Map<String, dynamic> data) {
+    final words = <String>{};
+    for (final key in ['productName', 'brand']) {
+      final value = _normalizeSearchText(data[key]);
+      if (value.isNotEmpty) {
+        words.add(value);
+        words.addAll(value.split(' ').where((word) => word.isNotEmpty));
+      }
+    }
+    return words;
   }
 
   // Checks whether the current value satisfies the is coke query rule used by this module.
