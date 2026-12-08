@@ -25,6 +25,12 @@ class SalesReportsScreen extends StatefulWidget {
 // Owns the mutable UI state and business interactions for the corresponding screen widget.
 class _SalesReportsScreenState extends State<SalesReportsScreen> {
   String _selectedFilter = 'This Month';
+  DateTime _specificDate = DateTime.now();
+  DateTimeRange _dateRange = DateTimeRange(
+    start: DateTime.now().subtract(const Duration(days: 6)),
+    end: DateTime.now(),
+  );
+  DateTime _selectedMonth = DateTime(DateTime.now().year, DateTime.now().month);
 
   // Display-only grouping; raw numeric values are kept in CSV exports.
   static final NumberFormat _currencyNumber = NumberFormat('#,##0.00', 'en_US');
@@ -40,24 +46,81 @@ class _SalesReportsScreenState extends State<SalesReportsScreen> {
     _transactionsStream = _makeTransactionsStream();
   }
 
-  // Limit the server query to the selected reporting period. Only the explicit
-  // All filter requests the full history. A stream is created once per filter.
-  Stream<QuerySnapshot<Map<String, dynamic>>> _makeTransactionsStream() {
-    final today = DateTime.now();
-    DateTime? start;
-    if (_selectedFilter == 'Today') {
-      start = DateTime(today.year, today.month, today.day);
-    } else if (_selectedFilter == 'This Week') {
-      final midnight = DateTime(today.year, today.month, today.day);
-      start = midnight.subtract(Duration(days: today.weekday - 1));
-    } else if (_selectedFilter == 'This Month') {
-      start = DateTime(today.year, today.month);
+  // All date bounds are local calendar midnights. The upper bound is
+  // exclusive, so late-night sales on the chosen end date remain included.
+  ({DateTime? start, DateTime? end}) _reportingBounds() {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    switch (_selectedFilter) {
+      case 'Today':
+        return (
+          start: today,
+          end: DateTime(today.year, today.month, today.day + 1),
+        );
+      case 'This Week':
+        final start = today.subtract(Duration(days: today.weekday - 1));
+        return (start: start, end: start.add(const Duration(days: 7)));
+      case 'This Month':
+        return (
+          start: DateTime(now.year, now.month),
+          end: DateTime(now.year, now.month + 1),
+        );
+      case 'Monthly':
+        return (
+          start: DateTime(_selectedMonth.year, _selectedMonth.month),
+          end: DateTime(_selectedMonth.year, _selectedMonth.month + 1),
+        );
+      case 'Specific Date':
+        return (
+          start: DateTime(
+            _specificDate.year,
+            _specificDate.month,
+            _specificDate.day,
+          ),
+          end: DateTime(
+            _specificDate.year,
+            _specificDate.month,
+            _specificDate.day + 1,
+          ),
+        );
+      case 'Date Range':
+        return (
+          start: DateTime(
+            _dateRange.start.year,
+            _dateRange.start.month,
+            _dateRange.start.day,
+          ),
+          end: DateTime(
+            _dateRange.end.year,
+            _dateRange.end.month,
+            _dateRange.end.day + 1,
+          ),
+        );
+      default:
+        return (start: null, end: null);
     }
-    final collection = FirebaseFirestore.instance.collection('transactions');
-    if (start == null) return collection.snapshots();
-    return collection
-        .where('createdAt', isGreaterThanOrEqualTo: Timestamp.fromDate(start))
-        .snapshots();
+  }
+
+  // Query only the selected period, to avoid reading the entire history for
+  // date-bound reports. The explicit All filter retrieves full history.
+  Stream<QuerySnapshot<Map<String, dynamic>>> _makeTransactionsStream() {
+    final bounds = _reportingBounds();
+    Query<Map<String, dynamic>> query = FirebaseFirestore.instance.collection(
+      'transactions',
+    );
+    if (bounds.start != null) {
+      query = query.where(
+        'createdAt',
+        isGreaterThanOrEqualTo: Timestamp.fromDate(bounds.start!),
+      );
+    }
+    if (bounds.end != null) {
+      query = query.where(
+        'createdAt',
+        isLessThan: Timestamp.fromDate(bounds.end!),
+      );
+    }
+    return query.snapshots();
   }
 
   double _money(dynamic value) {
@@ -82,47 +145,149 @@ class _SalesReportsScreenState extends State<SalesReportsScreen> {
     return null;
   }
 
-  // Checks whether the current value satisfies the matches filter rule used by this module.
+  // Use the same local calendar bounds for all summaries, charts and exports.
   bool _matchesFilter(DateTime? date) {
     if (date == null) return false;
-
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final transactionDate = DateTime(date.year, date.month, date.day);
-
-    if (_selectedFilter == 'Today') {
-      return transactionDate == today;
-    }
-
-    if (_selectedFilter == 'This Week') {
-      final startOfWeek = today.subtract(Duration(days: today.weekday - 1));
-      final endOfWeek = startOfWeek.add(const Duration(days: 6));
-
-      return !transactionDate.isBefore(startOfWeek) &&
-          !transactionDate.isAfter(endOfWeek);
-    }
-
-    if (_selectedFilter == 'This Month') {
-      return transactionDate.year == now.year &&
-          transactionDate.month == now.month;
-    }
-
+    final bounds = _reportingBounds();
+    if (bounds.start != null && date.isBefore(bounds.start!)) return false;
+    if (bounds.end != null && !date.isBefore(bounds.end!)) return false;
     return true;
   }
 
-  // Filters chip according to the current user selection or business rule.
+  void _applyFilter(String name) {
+    setState(() {
+      _selectedFilter = name;
+      _transactionsStream = _makeTransactionsStream();
+    });
+  }
+
+  Future<void> _chooseSpecificDate() async {
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: _specificDate,
+      firstDate: DateTime(2000),
+      lastDate: DateTime(DateTime.now().year + 2, 12, 31),
+      helpText: 'Select sales report date',
+    );
+    if (picked == null || !mounted) return;
+    setState(() {
+      _specificDate = picked;
+      _selectedFilter = 'Specific Date';
+      _transactionsStream = _makeTransactionsStream();
+    });
+  }
+
+  Future<void> _chooseDateRange() async {
+    final picked = await showDateRangePicker(
+      context: context,
+      initialDateRange: _dateRange,
+      firstDate: DateTime(2000),
+      lastDate: DateTime(DateTime.now().year + 2, 12, 31),
+      helpText: 'Select start and end dates',
+      saveText: 'APPLY',
+    );
+    if (picked == null || !mounted) return;
+    setState(() {
+      _dateRange = picked;
+      _selectedFilter = 'Date Range';
+      _transactionsStream = _makeTransactionsStream();
+    });
+  }
+
+  Future<void> _chooseMonth() async {
+    var year = _selectedMonth.year;
+    var month = _selectedMonth.month;
+    final picked = await showDialog<DateTime>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Select reporting month'),
+          content: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              DropdownButton<int>(
+                value: month,
+                items: [
+                  for (var m = 1; m <= 12; m++)
+                    DropdownMenuItem(
+                      value: m,
+                      child: Text(DateFormat('MMMM').format(DateTime(2024, m))),
+                    ),
+                ],
+                onChanged: (value) {
+                  if (value != null) setDialogState(() => month = value);
+                },
+              ),
+              const SizedBox(width: 14),
+              DropdownButton<int>(
+                value: year,
+                items: [
+                  for (var y = 2000; y <= DateTime.now().year + 2; y++)
+                    DropdownMenuItem(value: y, child: Text('$y')),
+                ],
+                onChanged: (value) {
+                  if (value != null) setDialogState(() => year = value);
+                },
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () =>
+                  Navigator.pop(dialogContext, DateTime(year, month)),
+              child: const Text('Apply'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    setState(() {
+      _selectedMonth = picked;
+      _selectedFilter = 'Monthly';
+      _transactionsStream = _makeTransactionsStream();
+    });
+  }
+
+  String get _periodLabel {
+    switch (_selectedFilter) {
+      case 'Specific Date':
+        return DateFormat('MMMM d, yyyy').format(_specificDate);
+      case 'Date Range':
+        return '${DateFormat('MMM d, yyyy').format(_dateRange.start)} – '
+            '${DateFormat('MMM d, yyyy').format(_dateRange.end)}';
+      case 'Monthly':
+        return DateFormat('MMMM yyyy').format(_selectedMonth);
+      case 'All':
+        return 'All records';
+      default:
+        return _selectedFilter;
+    }
+  }
+
   Widget _filterChip(String label) {
     final selected = _selectedFilter == label;
-
-    // Handles the choice chip logic used by this module.
     return ChoiceChip(
       label: Text(label),
       selected: selected,
       onSelected: (_) {
-        setState(() {
-          _selectedFilter = label;
-          _transactionsStream = _makeTransactionsStream();
-        });
+        switch (label) {
+          case 'Specific Date':
+            _chooseSpecificDate();
+            break;
+          case 'Date Range':
+            _chooseDateRange();
+            break;
+          case 'Monthly':
+            _chooseMonth();
+            break;
+          default:
+            _applyFilter(label);
+        }
       },
       selectedColor: const Color(0xFF1565C0),
       labelStyle: TextStyle(
@@ -336,7 +501,7 @@ class _SalesReportsScreenState extends State<SalesReportsScreen> {
               ),
             pw.SizedBox(height: 8),
             pw.Text(
-              'Sales Report — $_selectedFilter',
+              'Sales Report — $_periodLabel',
               style: pw.TextStyle(fontSize: 17, fontWeight: pw.FontWeight.bold),
             ),
             pw.SizedBox(height: 16),
@@ -722,11 +887,25 @@ class _SalesReportsScreenState extends State<SalesReportsScreen> {
                       _filterChip('Today'),
                       _filterChip('This Week'),
                       _filterChip('This Month'),
+                      _filterChip('Monthly'),
+                      _filterChip('Specific Date'),
+                      _filterChip('Date Range'),
                       _filterChip('All'),
                     ],
                   ),
                 ),
-                // Handles the sized box logic used by this module.
+                const SizedBox(height: 8),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 5),
+                  child: Text(
+                    'Showing sales for: $_periodLabel',
+                    style: const TextStyle(
+                      color: Color(0xFF53657C),
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
                 const SizedBox(height: 16),
                 LayoutBuilder(
                   builder: (context, constraints) {

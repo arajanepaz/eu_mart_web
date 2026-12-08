@@ -34,6 +34,7 @@ class _UnifiedInventoryWorkspaceState extends State<ProductsInventoryScreen> {
 
   static const _sections = <({String name, IconData icon})>[
     (name: 'Products', icon: Icons.inventory_2_outlined),
+    (name: 'Expired Products', icon: Icons.event_busy_outlined),
     (name: 'Stock Movements', icon: Icons.swap_horiz_outlined),
     (name: 'Restock', icon: Icons.low_priority_outlined),
     (name: 'Suppliers', icon: Icons.local_shipping_outlined),
@@ -172,12 +173,12 @@ class _UnifiedInventoryWorkspaceState extends State<ProductsInventoryScreen> {
 
   Widget _tabLabel(int index, {required bool selected}) {
     final name = _sections[index].name;
-    if (index != 1 && index != 2) return Text(name);
-    final count = index == 1 ? _recentMovementCount : _restockAttentionCount;
-    final ready = index == 1 ? _movementCountReady : _restockCountReady;
-    final isAttention = index == 2 && count > 0;
+    if (index != 2 && index != 3) return Text(name);
+    final count = index == 2 ? _recentMovementCount : _restockAttentionCount;
+    final ready = index == 2 ? _movementCountReady : _restockCountReady;
+    final isAttention = index == 3 && count > 0;
     return Tooltip(
-      message: index == 1
+      message: index == 2
           ? 'Stock movement records in the last 7 days'
           : 'Active, non-expired products with stock at/below low-stock threshold',
       child: Row(
@@ -217,11 +218,12 @@ class _UnifiedInventoryWorkspaceState extends State<ProductsInventoryScreen> {
 
   Widget _contentFor(int section) => switch (section) {
     0 => const _ProductsCatalogScreen(),
-    1 => const StockMovementScreen(),
-    2 => const RestockSuggestionsScreen(),
-    3 => const SupplierManagementScreen(),
-    4 => const BarcodeGeneratorScreen(),
-    5 => const PromotionsManagementScreen(),
+    1 => const _ProductsCatalogScreen(expiredOnly: true),
+    2 => const StockMovementScreen(),
+    3 => const RestockSuggestionsScreen(),
+    4 => const SupplierManagementScreen(),
+    5 => const BarcodeGeneratorScreen(),
+    6 => const PromotionsManagementScreen(),
     _ => const SizedBox.shrink(),
   };
 
@@ -488,9 +490,11 @@ class _InventoryProductCardState extends State<_InventoryProductCard> {
                             vertical: 4,
                           ),
                           decoration: BoxDecoration(
-                            color: widget.active
-                                ? const Color(0xFF1565C0)
-                                : const Color(0xFFF1F3F5),
+                            color: widget.expired
+                                ? const Color(0xFFFDE8E8)
+                                : (widget.active
+                                      ? const Color(0xFFEAF3FF)
+                                      : const Color(0xFFF1F3F5)),
                             borderRadius: BorderRadius.circular(20),
                           ),
                           child: Text(
@@ -498,9 +502,11 @@ class _InventoryProductCardState extends State<_InventoryProductCard> {
                                 ? 'EXPIRED'
                                 : (widget.active ? 'ACTIVE' : 'INACTIVE'),
                             style: TextStyle(
-                              color: widget.active
-                                  ? const Color(0xFF1565C0)
-                                  : Colors.grey,
+                              color: widget.expired
+                                  ? const Color(0xFFB91C1C)
+                                  : (widget.active
+                                        ? const Color(0xFF1565C0)
+                                        : Colors.grey),
                               fontSize: 9.5,
                               fontWeight: FontWeight.w900,
                             ),
@@ -593,8 +599,10 @@ class _InventoryProductCardState extends State<_InventoryProductCard> {
 
 // Screen widget for owner product and inventory management including product creation, editing, stock data, pricing, and expiration information.
 class _ProductsCatalogScreen extends StatefulWidget {
-  // Handles the products inventory screen logic used by this module.
-  const _ProductsCatalogScreen({super.key});
+  // Products and Expired Products use the same inventory tools and catalog cache.
+  final bool expiredOnly;
+
+  const _ProductsCatalogScreen({super.key, this.expiredOnly = false});
 
   @override
   State<_ProductsCatalogScreen> createState() => _ProductsCatalogScreenState();
@@ -609,8 +617,40 @@ class _ProductsCatalogScreenState extends State<_ProductsCatalogScreen> {
   static const int _productsPerPage = 25;
   int _currentPage = 0;
   int _lowStockThreshold = 10;
+  Timer? _expirationDayRefresh;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>?
   _thresholdSubscription;
+
+  // A scanner may send no characters at all when a label is damaged.
+  // The owner can explicitly display instructions without confusing this
+  // situation with a scanned but unregistered barcode.
+  void _showUnreadableBarcodeHelp() {
+    if (!mounted) return;
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.report_problem_outlined, color: Color(0xFFB45309)),
+            SizedBox(width: 10),
+            Expanded(child: Text('UNABLE TO READ BARCODE')),
+          ],
+        ),
+        content: const Text(
+          'The barcode could not be decoded by the scanner. '
+          'Try scanning again, clean or flatten the label, or search by '
+          'product name. This is different from a readable barcode that '
+          'has no matching product in EÜ MART.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
+  }
 
   // ------------------------------------------------------------
   // SAFE FIRESTORE VALUE CONVERTERS
@@ -654,6 +694,26 @@ class _ProductsCatalogScreenState extends State<_ProductsCatalogScreen> {
 
     return '${date.year}-$month-$day';
   }
+
+  // An expiration date remains valid through the stated calendar day.
+  // Missing dates are non-expiring. Records are classified at display time,
+  // not moved or deleted from Firestore.
+  bool _isExpiredProduct(Map<String, dynamic> data) {
+    final raw = data['expirationDate'];
+    final expiry = _readDate(raw);
+    if (expiry == null) return false;
+    final now = DateTime.now();
+    return DateTime(
+      expiry.year,
+      expiry.month,
+      expiry.day,
+    ).isBefore(DateTime(now.year, now.month, now.day));
+  }
+
+  List<QueryDocumentSnapshot<Map<String, dynamic>>> get _sectionProducts =>
+      _allProducts
+          .where((doc) => _isExpiredProduct(doc.data()) == widget.expiredOnly)
+          .toList();
 
   // ------------------------------------------------------------
   // CSV IMPORT
@@ -1682,17 +1742,23 @@ class _ProductsCatalogScreenState extends State<_ProductsCatalogScreen> {
   bool _productsLoading = true;
   String? _productsError;
 
-  int _activeCount = 0;
-  int get _lowStockCount => _allProducts.where((document) {
+  int get _activeCount => _sectionProducts
+      .where((document) => document.data()['isActive'] != false)
+      .length;
+  int get _lowStockCount => _sectionProducts.where((document) {
     final stock = _readInt(document.data()['stock']);
     return stock > 0 && stock <= _lowStockThreshold;
   }).length;
-  int _totalStock = 0;
+  int get _totalStock => _sectionProducts.fold<int>(
+    0,
+    (total, document) => total + _readInt(document.data()['stock']),
+  );
 
   @override
   void initState() {
     super.initState();
     _loadProducts();
+    _scheduleExpirationDayRefresh();
     _thresholdSubscription = FirebaseFirestore.instance
         .collection('settings')
         .doc('system')
@@ -1706,6 +1772,25 @@ class _ProductsCatalogScreenState extends State<_ProductsCatalogScreen> {
             setState(() => _lowStockThreshold = threshold);
           }
         });
+  }
+
+  // Reclassify products automatically when the local calendar day changes.
+  // This updates both inventory tabs without changing Firestore documents.
+  void _scheduleExpirationDayRefresh() {
+    _expirationDayRefresh?.cancel();
+    final now = DateTime.now();
+    final nextDay = DateTime(now.year, now.month, now.day + 1);
+    _expirationDayRefresh = Timer(
+      nextDay.difference(now) + const Duration(seconds: 1),
+      () {
+        if (!mounted) return;
+        setState(() {
+          _currentPage = 0;
+          _selectedCategory = 'All';
+        });
+        _scheduleExpirationDayRefresh();
+      },
+    );
   }
 
   // Cache the catalog, then subscribe only to recently changed products.
@@ -1774,24 +1859,16 @@ class _ProductsCatalogScreenState extends State<_ProductsCatalogScreen> {
     List<QueryDocumentSnapshot<Map<String, dynamic>>> documents,
   ) {
     if (!mounted) return;
-    final activeCount = documents
-        .where((document) => document.data()['isActive'] != false)
-        .length;
-    final totalStock = documents.fold<int>(
-      0,
-      (total, document) => total + _readInt(document.data()['stock']),
-    );
     setState(() {
       _allProducts = documents;
-      _activeCount = activeCount;
-      _totalStock = totalStock;
       _productsLoading = false;
       _productsError = null;
       if (_selectedCategory != 'All' &&
           !documents.any(
             (doc) =>
+                _isExpiredProduct(doc.data()) == widget.expiredOnly &&
                 _productCategory(doc.data()).toLowerCase() ==
-                _selectedCategory.toLowerCase(),
+                    _selectedCategory.toLowerCase(),
           )) {
         _selectedCategory = 'All';
       }
@@ -1894,7 +1971,7 @@ class _ProductsCatalogScreenState extends State<_ProductsCatalogScreen> {
 
   List<String> get _productCategories {
     final categories = <String, String>{};
-    for (final product in _allProducts) {
+    for (final product in _sectionProducts) {
       final category = _productCategory(product.data());
       categories.putIfAbsent(category.toLowerCase(), () => category);
     }
@@ -1903,46 +1980,61 @@ class _ProductsCatalogScreenState extends State<_ProductsCatalogScreen> {
     return ['All', ...sorted.where((name) => name.toLowerCase() != 'all')];
   }
 
-  Widget _categoryChips() {
+  // Compact category dropdown replaces the horizontally scrolling chips.
+  // Categories come from the already-loaded products (no extra Firestore reads).
+  Widget _categoryDropdown() {
     final categories = _productCategories;
-    return SizedBox(
-      height: 46,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        itemCount: categories.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 8),
-        itemBuilder: (context, index) {
-          final category = categories[index];
-          final selected = _selectedCategory == category;
-          return ChoiceChip(
-            label: Text(category),
-            selected: selected,
-            onSelected: (_) => setState(() {
+    final selected = categories.contains(_selectedCategory)
+        ? _selectedCategory
+        : 'All';
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 360),
+        child: DropdownButtonFormField<String>(
+          value: selected,
+          isExpanded: true,
+          menuMaxHeight: 380,
+          decoration: InputDecoration(
+            labelText: 'Category',
+            prefixIcon: const Icon(
+              Icons.category_outlined,
+              color: Color(0xFF1565C0),
+            ),
+            filled: true,
+            fillColor: Colors.white,
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 14,
+              vertical: 12,
+            ),
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(10),
+              borderSide: const BorderSide(color: Color(0xFFDDE6F1)),
+            ),
+          ),
+          items: categories.map((category) {
+            return DropdownMenuItem<String>(
+              value: category,
+              child: Text(
+                category == 'All' ? 'All Categories' : category,
+                overflow: TextOverflow.ellipsis,
+              ),
+            );
+          }).toList(),
+          onChanged: (category) {
+            if (category == null) return;
+            setState(() {
               _selectedCategory = category;
               _currentPage = 0;
-            }),
-            selectedColor: const Color(0xFFD9EAFE),
-            labelStyle: TextStyle(
-              color: selected
-                  ? const Color(0xFF0D47A1)
-                  : const Color(0xFF48566A),
-              fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
-            ),
-            side: BorderSide(
-              color: selected
-                  ? const Color(0xFF1565C0)
-                  : const Color(0xFFDDE6F1),
-            ),
-            backgroundColor: Colors.white,
-            showCheckmark: false,
-          );
-        },
+            });
+          },
+        ),
       ),
     );
   }
 
   List<QueryDocumentSnapshot<Map<String, dynamic>>> get _filteredProducts {
-    return _allProducts.where((document) {
+    return _sectionProducts.where((document) {
       final data = document.data();
       final matchesCategory =
           _selectedCategory == 'All' ||
@@ -2054,16 +2146,18 @@ class _ProductsCatalogScreenState extends State<_ProductsCatalogScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         // Handles the row logic used by this module.
-                        const Row(
+                        Row(
                           children: [
-                            Icon(
+                            const Icon(
                               Icons.inventory_2_outlined,
                               color: Colors.white,
                               size: 26,
                             ),
-                            SizedBox(width: 10),
+                            const SizedBox(width: 10),
                             Text(
-                              'Products & Inventory',
+                              widget.expiredOnly
+                                  ? 'Expired Products'
+                                  : 'Products & Inventory',
                               style: TextStyle(
                                 color: Colors.white,
                                 fontSize: 24,
@@ -2075,8 +2169,9 @@ class _ProductsCatalogScreenState extends State<_ProductsCatalogScreen> {
                         // Handles the sized box logic used by this module.
                         const SizedBox(height: 7),
                         Text(
-                          'Manage products, stock, pricing, '
-                          'barcodes, and expiration details.',
+                          widget.expiredOnly
+                              ? 'Review and manage expired inventory records. Products remain in Firestore but are excluded from the regular listing.'
+                              : 'Manage non-expired products, stock, pricing, barcodes, and expiration details.',
                           style: TextStyle(
                             color: Colors.white.withValues(alpha: 0.82),
                             fontSize: 13,
@@ -2101,39 +2196,41 @@ class _ProductsCatalogScreenState extends State<_ProductsCatalogScreen> {
                           icon: const Icon(Icons.refresh),
                           label: const Text('REFRESH INVENTORY'),
                         ),
-                        OutlinedButton.icon(
-                          onPressed: () async {
-                            // Handles the import products from csv logic used by this module.
-                            await _importProductsFromCsv();
-                            await _loadProducts(forceServer: true);
-                          },
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: Colors.white,
-                            side: BorderSide(
-                              color: Colors.white.withValues(alpha: 0.65),
+                        if (!widget.expiredOnly)
+                          OutlinedButton.icon(
+                            onPressed: () async {
+                              // Handles the import products from csv logic used by this module.
+                              await _importProductsFromCsv();
+                              await _loadProducts(forceServer: true);
+                            },
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: Colors.white,
+                              side: BorderSide(
+                                color: Colors.white.withValues(alpha: 0.65),
+                              ),
+                              minimumSize: const Size(150, 48),
                             ),
-                            minimumSize: const Size(150, 48),
+                            icon: const Icon(Icons.upload_file_outlined),
+                            label: const Text('IMPORT CSV'),
                           ),
-                          icon: const Icon(Icons.upload_file_outlined),
-                          label: const Text('IMPORT CSV'),
-                        ),
-                        ElevatedButton.icon(
-                          onPressed: () async {
-                            // Opens the product dialog interface using the current record or screen state.
-                            await _showProductDialog();
-                          },
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: Colors.white,
-                            foregroundColor: const Color(0xFF1565C0),
-                            minimumSize: const Size(180, 48),
-                            elevation: 0,
+                        if (!widget.expiredOnly)
+                          ElevatedButton.icon(
+                            onPressed: () async {
+                              // Opens the product dialog interface using the current record or screen state.
+                              await _showProductDialog();
+                            },
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.white,
+                              foregroundColor: const Color(0xFF1565C0),
+                              minimumSize: const Size(180, 48),
+                              elevation: 0,
+                            ),
+                            icon: const Icon(Icons.add_rounded),
+                            label: const Text(
+                              'ADD PRODUCT',
+                              style: TextStyle(fontWeight: FontWeight.w800),
+                            ),
                           ),
-                          icon: const Icon(Icons.add_rounded),
-                          label: const Text(
-                            'ADD PRODUCT',
-                            style: TextStyle(fontWeight: FontWeight.w800),
-                          ),
-                        ),
                       ],
                     );
 
@@ -2178,25 +2275,33 @@ class _ProductsCatalogScreenState extends State<_ProductsCatalogScreen> {
                         : 104,
                     children: [
                       _inventorySummaryCard(
-                        label: 'Total Products',
-                        value: '${_allProducts.length}',
+                        label: widget.expiredOnly
+                            ? 'Expired Products'
+                            : 'Non-Expired Products',
+                        value: '${_sectionProducts.length}',
                         icon: Icons.category_outlined,
                         color: const Color(0xFF1565C0),
                       ),
                       _inventorySummaryCard(
-                        label: 'Active Products',
+                        label: widget.expiredOnly
+                            ? 'Active Flag (Expired)'
+                            : 'Active Products',
                         value: '$_activeCount',
                         icon: Icons.check_circle_outline,
                         color: const Color(0xFF1565C0),
                       ),
                       _inventorySummaryCard(
-                        label: 'Low Stock',
+                        label: widget.expiredOnly
+                            ? 'Low Stock (Expired)'
+                            : 'Low Stock',
                         value: '$_lowStockCount',
                         icon: Icons.warning_amber_rounded,
                         color: const Color(0xFFEAF3FF),
                       ),
                       _inventorySummaryCard(
-                        label: 'Total Units',
+                        label: widget.expiredOnly
+                            ? 'Expired Units'
+                            : 'Total Units',
                         value: '$_totalStock',
                         icon: Icons.stacked_bar_chart_rounded,
                         color: const Color(0xFF1565C0),
@@ -2255,8 +2360,16 @@ class _ProductsCatalogScreenState extends State<_ProductsCatalogScreen> {
                   ),
                 ),
               ),
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton.icon(
+                  onPressed: _showUnreadableBarcodeHelp,
+                  icon: const Icon(Icons.report_problem_outlined, size: 18),
+                  label: const Text('Barcode unreadable?'),
+                ),
+              ),
               const SizedBox(height: 10),
-              _categoryChips(),
+              _categoryDropdown(),
               // Handles the sized box logic used by this module.
               const SizedBox(height: 16),
               SizedBox(
@@ -2520,11 +2633,15 @@ class _ProductsCatalogScreenState extends State<_ProductsCatalogScreen> {
                                   ),
                                 ),
                                 Text(
-                                  active ? 'Active' : 'Inactive',
+                                  _isExpiredProduct(data)
+                                      ? 'EXPIRED – NOT FOR SALE'
+                                      : (active ? 'Active' : 'Inactive'),
                                   style: TextStyle(
-                                    color: active
-                                        ? const Color(0xFF1565C0)
-                                        : Colors.grey,
+                                    color: _isExpiredProduct(data)
+                                        ? const Color(0xFFB91C1C)
+                                        : (active
+                                              ? const Color(0xFF1565C0)
+                                              : Colors.grey),
                                     fontSize: 10.5,
                                     fontWeight: FontWeight.w700,
                                   ),
@@ -2683,16 +2800,7 @@ class _ProductsCatalogScreenState extends State<_ProductsCatalogScreen> {
           stock: stock,
           lowStockThreshold: _lowStockThreshold,
           active: active,
-          expired: () {
-            final value = _readDate(data['expirationDate']);
-            if (value == null) return false;
-            final now = DateTime.now();
-            return DateTime(
-              value.year,
-              value.month,
-              value.day,
-            ).isBefore(DateTime(now.year, now.month, now.day));
-          }(),
+          expired: _isExpiredProduct(data),
           onTap: () => _showProductDialog(document: document),
           onEdit: () => _showProductDialog(document: document),
           onDelete: () => _confirmDelete(document),
@@ -2703,6 +2811,7 @@ class _ProductsCatalogScreenState extends State<_ProductsCatalogScreen> {
 
   @override
   void dispose() {
+    _expirationDayRefresh?.cancel();
     _productUpdatesSub?.cancel();
     _thresholdSubscription?.cancel();
     _searchController.dispose();

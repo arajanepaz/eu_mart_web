@@ -1,4 +1,5 @@
 // -----------------------------------------------------------------------------
+// Consolidated search V13: shared Filipino/English intent checks in Regular and AI paths.
 // Module overview: Core POS workflow: product search, AI assistance, barcode scanning, cart handling, payment, stock deduction, receipt generation, held transactions, and service timing.
 // Comments in this file document non-obvious behavior and maintenance intent.
 // -----------------------------------------------------------------------------
@@ -49,6 +50,10 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
   int _receiptPaperWidthMm = 58;
   final _cashController = TextEditingController();
   final Map<String, _CartItem> _cart = {};
+
+  // A temporary top-center overlay for high-priority POS alerts.
+  OverlayEntry? _priorityAlertEntry;
+  Timer? _priorityAlertTimer;
 
   DateTime? _transactionStartedAt;
   Timer? _durationTimer;
@@ -221,7 +226,12 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
 
     final saleBlockReason = _productSaleBlockReason(data);
     if (saleBlockReason != null) {
-      _message(saleBlockReason, Colors.blue);
+      _showPriorityAlert(
+        title: 'PRODUCT NOT AVAILABLE FOR SALE',
+        message: saleBlockReason,
+        backgroundColor: const Color(0xFFB91C1C),
+        icon: Icons.event_busy_rounded,
+      );
       return;
     }
 
@@ -229,7 +239,12 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     final name = (data['productName'] ?? 'Unknown Product').toString();
 
     if (stock <= 0) {
-      _message('$name is out of stock.', Colors.red);
+      _showPriorityAlert(
+        title: 'OUT OF STOCK',
+        message: '$name has no available stock and cannot be added.',
+        backgroundColor: const Color(0xFFB91C1C),
+        icon: Icons.inventory_2_outlined,
+      );
       return;
     }
 
@@ -239,7 +254,12 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
 
     if (existing != null) {
       if (existing.quantity >= stock) {
-        _message('Only $stock stock available for $name.', Colors.orange);
+        _showPriorityAlert(
+          title: 'STOCK LIMIT REACHED',
+          message: 'Only $stock unit(s) available for $name.',
+          backgroundColor: const Color(0xFFB45309),
+          icon: Icons.inventory_2_outlined,
+        );
         return;
       }
 
@@ -284,11 +304,13 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     });
 
     if (promoActive) {
-      _message(
-        promoType == 'Buy 1 Take 1'
-            ? '$name: Buy 1 Take 1 applied.'
-            : '$name: Promo price applied.',
-        Colors.green,
+      _showPriorityAlert(
+        title: 'PROMOTION APPLIED',
+        message: promoType == 'Buy 1 Take 1'
+            ? '$name: Buy 1 Take 1 promotion applied.'
+            : '$name: Promotional price applied.',
+        backgroundColor: const Color(0xFF166534),
+        icon: Icons.local_offer_rounded,
       );
     }
   }
@@ -299,12 +321,23 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     if (product != null) {
       final reason = _productSaleBlockReason(product.data());
       if (reason != null) {
-        _message(reason, Colors.blue);
+        _showPriorityAlert(
+          title: 'PRODUCT NOT AVAILABLE FOR SALE',
+          message: reason,
+          backgroundColor: const Color(0xFFB91C1C),
+          icon: Icons.event_busy_rounded,
+        );
         return;
       }
     }
     if (item.quantity >= item.availableStock) {
-      _message('Only ${item.availableStock} stock available.', Colors.orange);
+      _showPriorityAlert(
+        title: 'STOCK LIMIT REACHED',
+        message:
+            'Only ${item.availableStock} unit(s) available for ${item.productName}.',
+        backgroundColor: const Color(0xFFB45309),
+        icon: Icons.inventory_2_outlined,
+      );
       return;
     }
 
@@ -333,7 +366,12 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     if (product != null) {
       final reason = _productSaleBlockReason(product.data());
       if (reason != null) {
-        _message(reason, Colors.blue);
+        _showPriorityAlert(
+          title: 'PRODUCT NOT AVAILABLE FOR SALE',
+          message: reason,
+          backgroundColor: const Color(0xFFB91C1C),
+          icon: Icons.event_busy_rounded,
+        );
         return;
       }
     }
@@ -410,6 +448,71 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     // similarly spelled items from another brand/category via fuzzy matching.
     // This in-memory pass is cheap and adds no Firestore reads.
     final searchText = _normalizeSearchText(normalized);
+
+    // MSG is often called vetsin/betsin in Filipino. Search product facts,
+    // not the broad Seasonings category, and preserve exact Ajinomoto brand
+    // lookup when no vetsin/MSG intent is expressed.
+    if (_requestedCategory(searchText) == 'msg') {
+      final wantsAjinomoto =
+          _containsSearchPhrase(searchText, 'ajinomoto') ||
+          _containsSearchPhrase(searchText, 'aji no moto');
+      final matches = _activeProducts
+          .where((product) {
+            final data = product.data();
+            if (!_matchesVerifiedSearchGroup(data, 'msg')) return false;
+            if (!wantsAjinomoto) return true;
+            final title = _normalizeSearchText(data['productName']);
+            final brand = _normalizeSearchText(data['brand']);
+            return _containsSearchPhrase(title, 'ajinomoto') ||
+                _containsSearchPhrase(brand, 'ajinomoto') ||
+                _containsSearchPhrase(title, 'aji no moto');
+          })
+          .take(_maxVisibleProducts)
+          .toList();
+      if (!mounted || generation != _searchGeneration) return;
+      setState(() => _visibleProducts = matches);
+      return;
+    }
+
+    // Strict pantry / personal-care synonym lookups. Use the same verified
+    // product classification as AI, rather than fuzzy matches to an entire
+    // grocery department. This also covers descriptive packaging phrases.
+    final recognizedGroup = _requestedCategory(searchText);
+    if ((recognizedGroup != null &&
+        <String>{
+          'eggs',
+          'pepper',
+          'bodypowder',
+          'oil',
+          'wipes',
+          'firstaidalcohol',
+          'seasoning',
+          'chips',
+          'coffee',
+          'milk',
+          'bathsoap',
+          'dishwashing',
+          'soapgeneral',
+          'shampoo',
+          'beverages',
+          'laundry',
+          'water',
+          'juice',
+          'toothpaste',
+          'cleaning',
+          'noodles',
+          'condiments',
+          'diapers',
+          'canned',
+          'snacks',
+          'bread',
+        }.contains(recognizedGroup))) {
+      final group = recognizedGroup!;
+      final matches = _searchGroupLocally(searchText);
+      if (!mounted || generation != _searchGeneration) return;
+      setState(() => _visibleProducts = matches);
+      return;
+    }
 
     // Recognize only approved Coke aliases and common Coke typing mistakes.
     // Match real Coke/Coca-Cola catalog products before fuzzy scoring so
@@ -645,6 +748,7 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
       'delata',
       'snacks',
       'chichirya',
+      'chips',
       'tinapay',
       'bread',
       'sabon panligo',
@@ -687,7 +791,7 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     // Keep the existing fast phrase path for other searches.
     if (phraseNames.isNotEmpty &&
         qualifiedStapleType == null &&
-        (_requestedCategory(searchText) == null || requireProductWordMatch)) {
+        _requestedCategory(searchText) == null) {
       if (!mounted || generation != _searchGeneration) return;
       setState(() {
         _visibleProducts = phraseNames.take(_maxVisibleProducts).toList();
@@ -717,6 +821,21 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
           !_matchesRegularStaple(product.data(), qualifiedStapleType)) {
         continue;
       }
+      final categoryIntent = _requestedCategory(searchText);
+      if (categoryIntent != null &&
+          (!_matchesVerifiedSearchGroup(product.data(), categoryIntent) ||
+              !_matchesAdditionalCatalogClues(
+                product.data(),
+                searchText,
+                categoryIntent,
+              ))) {
+        continue;
+      }
+      if (!_matchesDescriptiveShampooSize(product.data(), searchText) ||
+          !_matchesDescriptiveSoapSize(product.data(), searchText) ||
+          !_matchesDescriptiveChipsSize(product.data(), searchText)) {
+        continue;
+      }
       final score = _localProductSearchScore(
         product,
         strictProductWords: requireProductWordMatch,
@@ -736,6 +855,21 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
           .map((entry) => entry.$2)
           .toList();
     });
+  }
+
+  // A USB scanner that cannot decode a damaged label usually sends no text
+  // to Flutter. This is an explicit cashier action, not an automatic claim
+  // that an unreadable barcode was detected by the application.
+  void _showUnreadableBarcodeGuidance() {
+    if (!mounted) return;
+    _showPriorityAlert(
+      title: 'UNABLE TO READ BARCODE',
+      message:
+          'The barcode could not be scanned. Try again, clean or flatten the label, '
+          'or search for the product by name. No item was added to the cart.',
+      backgroundColor: const Color(0xFFB45309),
+      icon: Icons.qr_code_scanner_rounded,
+    );
   }
 
   // Single entry point for keyboard-wedge USB/Bluetooth barcode scans.
@@ -820,11 +954,135 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     });
   }
 
-  // Shows a short color-coded status message to the current user.
+  // Removes the top-center alert and prevents older timers from closing a new one.
+  void _dismissPriorityAlert() {
+    _priorityAlertTimer?.cancel();
+    _priorityAlertTimer = null;
+    final entry = _priorityAlertEntry;
+    _priorityAlertEntry = null;
+    entry?.remove();
+    entry?.dispose();
+  }
+
+  // Top-center POS alert; does not cover the cart or Pay Now button.
+  // Visual-only: existing expiry/stock/promotion checks are unchanged.
+  void _showPriorityAlert({
+    required String title,
+    required String message,
+    required Color backgroundColor,
+    required IconData icon,
+  }) {
+    if (!mounted) return;
+    _dismissPriorityAlert();
+
+    _priorityAlertEntry = OverlayEntry(
+      builder: (overlayContext) => Positioned(
+        top: 0,
+        left: 0,
+        right: 0,
+        child: SafeArea(
+          bottom: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 680),
+                child: Material(
+                  color: backgroundColor,
+                  elevation: 12,
+                  shadowColor: Colors.black38,
+                  borderRadius: BorderRadius.circular(14),
+                  clipBehavior: Clip.antiAlias,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(18, 14, 10, 14),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(icon, color: Colors.white, size: 34),
+                        const SizedBox(width: 14),
+                        Expanded(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                title,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                              const SizedBox(height: 5),
+                              Text(
+                                message,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w600,
+                                  height: 1.3,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Close alert',
+                          onPressed: _dismissPriorityAlert,
+                          icon: const Icon(
+                            Icons.close_rounded,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    Overlay.of(context, rootOverlay: true).insert(_priorityAlertEntry!);
+    _priorityAlertTimer = Timer(
+      const Duration(seconds: 7),
+      _dismissPriorityAlert,
+    );
+  }
+
+  // Route all legacy POS messages through the same top-center overlay.
+  // This also covers quantity-field validation, which previously still used
+  // a bottom SnackBar even after the main stock/promotion alerts were moved.
   void _message(String text, Color color) {
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(text), backgroundColor: color));
+    if (!mounted) return;
+    final isPromotion = color == Colors.green;
+    final isStockWarning = color == Colors.orange;
+    final isBlocked = color == Colors.red || color == Colors.blue;
+    _showPriorityAlert(
+      title: isPromotion
+          ? 'PROMOTION APPLIED'
+          : isStockWarning
+          ? 'STOCK WARNING'
+          : isBlocked
+          ? 'PRODUCT NOT AVAILABLE FOR SALE'
+          : 'POS NOTICE',
+      message: text,
+      backgroundColor: isPromotion
+          ? const Color(0xFF166534)
+          : isStockWarning
+          ? const Color(0xFFB45309)
+          : isBlocked
+          ? const Color(0xFFB91C1C)
+          : const Color(0xFF1D4ED8),
+      icon: isPromotion
+          ? Icons.local_offer_rounded
+          : isStockWarning
+          ? Icons.inventory_2_outlined
+          : isBlocked
+          ? Icons.event_busy_rounded
+          : Icons.info_outline_rounded,
+    );
   }
 
   // Writes automatically detected POS/service problems to the service_issues collection for owner monitoring.
@@ -926,6 +1184,14 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     ],
     'rice': ['rice', 'bigas', 'kanin', 'sinandomeng', 'dinorado', 'jasponica'],
     'salt': ['salt', 'asin', 'iodized salt', 'rock salt'],
+    'msg': [
+      'vetsin',
+      'bet sin',
+      'bet-sin',
+      'monosodium glutamate',
+      'msg',
+      'ajinomoto',
+    ],
     'oil': [
       'oil',
       'mantika',
@@ -956,6 +1222,28 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
       'corned beef',
       'tuna',
       'meat loaf',
+    ],
+    'chips': [
+      'chips',
+      'chichirya',
+      'potato chips',
+      'corn chips',
+      'crisps',
+      'piattos',
+      'nova',
+      'v cut',
+      'vcut',
+      'clover chips',
+      'chippy',
+      'mr chips',
+      'mang juan',
+      'cracklings',
+      'cheezy',
+      'doritos',
+      'lays',
+      'roller coaster',
+      'snacku',
+      'corn curls',
     ],
     'snacks': [
       'snack',
@@ -1031,7 +1319,24 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
       'ketchup',
     ],
     'eggs': ['egg', 'eggs', 'itlog'],
+    'pepper': [
+      'paminta',
+      'black pepper',
+      'white pepper',
+      'ground pepper',
+      'peppercorn',
+    ],
+    'bodypowder': [
+      'pulbos',
+      'pulbo',
+      'body powder',
+      'face powder',
+      'baby powder',
+      'talcum powder',
+      'prickly heat powder',
+    ],
     'diapers': ['diaper', 'diapers', 'lampin', 'pampers'],
+    'soapgeneral': ['soap', 'sabon'],
   };
 
   static const Map<String, List<String>> _intentPhrases = {
@@ -1054,6 +1359,7 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     'milk': ['gatas', 'milk', 'condensada', 'evaporada'],
     'rice': ['bigas', 'rice'],
     'salt': ['asin', 'salt'],
+    'msg': ['vetsin', 'bet sin', 'bet-sin', 'monosodium glutamate', 'msg'],
     'oil': ['mantika', 'cooking oil', 'edible oil', 'vegetable oil'],
     'sugar': ['asukal', 'sugar'],
     'flour': ['harina', 'flour'],
@@ -1067,7 +1373,8 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
       'sardines',
       'corned beef',
     ],
-    'snacks': ['chichirya', 'snacks', 'snack', 'biskwit', 'biscuits', 'chips'],
+    'chips': ['chichirya', 'chips', 'potato chips', 'corn chips'],
+    'snacks': ['snacks', 'snack', 'biskwit', 'biscuits'],
     'bread': ['tinapay', 'bread'],
     'bathsoap': [
       'sabon panligo',
@@ -1095,7 +1402,31 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     'cleaning': ['panglinis', 'cleaner', 'disinfectant', 'bleach'],
     'condiments': ['sawsawan', 'condiments', 'toyo', 'suka', 'patis'],
     'eggs': ['itlog', 'eggs', 'egg'],
+    'wipes': ['baby wipes', 'wet wipes', 'wipes'],
+    'firstaidalcohol': ['alcohol sa sugat', 'rubbing alcohol', 'ethyl alcohol'],
+    'seasoning': ['pang halo sa niluluto', 'pampalasa'],
+    'pepper': [
+      'paminta',
+      'black pepper',
+      'white pepper',
+      'ground pepper',
+      'peppercorn',
+    ],
+    'bodypowder': [
+      'pulbos',
+      'pulbo',
+      'powder sa mukha',
+      'powder sa katawan',
+      'powder sa mukha at katawan',
+      'face powder',
+      'body powder',
+      'baby powder',
+      'talcum powder',
+      'pulbos sa mukha',
+      'pulbos sa katawan',
+    ],
     'diapers': ['diapers', 'diaper', 'lampin'],
+    'soapgeneral': ['soap', 'sabon'],
   };
 
   bool _containsSearchPhrase(String text, String phrase) {
@@ -1108,13 +1439,901 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
   String? _requestedCategory(String query) {
     final q = _normalizeSearchText(query);
     if (q.isEmpty) return null;
-    // Specific request first; otherwise generic beverage is appropriate.
+    // Most-specific Filipino descriptions first. Do not let generic "sabon"
+    // override laundry, bathing, or dishwashing intents.
+    bool any(List<String> phrases) =>
+        phrases.any((phrase) => _containsSearchPhrase(q, phrase));
+    if (any(const [
+      'sabon pang laba',
+      'sabon pan laba',
+      'sabon panlaba',
+      'sabon panglaba',
+      'pang laba',
+      'pan laba',
+      'pang laundry',
+    ]))
+      return 'laundry';
+    if (any(const [
+      'sabon pang ligo',
+      'sabon pan ligo',
+      'sabon panligo',
+      'sabon pangligo',
+      'bath soap',
+      'panligo',
+      'pang ligo',
+    ]))
+      return 'bathsoap';
+    if (any(const [
+      'pang hugas ng plato',
+      'panghugas ng plato',
+      'pang hugas plato',
+      'panghugas plato',
+      'dish washing',
+      'sabon pang hugas',
+      'sabon panghugas',
+    ]))
+      return 'dishwashing';
+    if (any(const [
+      'alcohol sa sugat',
+      'alkohol sa sugat',
+      'pang linis ng sugat',
+      'rubbing alcohol',
+      'ethyl alcohol',
+      'isopropyl alcohol',
+      'alcohol pang sugat',
+    ]))
+      return 'firstaidalcohol';
+    if (any(const [
+      'baby wipes',
+      'wet wipes',
+      'wipes',
+      'pamunas ng baby',
+      'pamunas kay baby',
+    ]))
+      return 'wipes';
+    if (any(const [
+      'pulbo',
+      'pulbos',
+      'powder sa mukha',
+      'powder sa katawan',
+      'face powder',
+      'body powder',
+      'baby powder',
+    ]))
+      return 'bodypowder';
+    if (any(const [
+      'vetsin',
+      'betsin',
+      'bet sin',
+      'msg',
+      'monosodium glutamate',
+    ]))
+      return 'msg';
+    if (any(const [
+      'pang halo sa niluluto',
+      'panghalo sa niluluto',
+      'pampalasa sa niluluto',
+      'pampalasa sa ulam',
+    ]))
+      return 'seasoning';
     for (final entry in _intentPhrases.entries) {
       if (entry.value.any((word) => _containsSearchPhrase(q, word))) {
         return entry.key;
       }
     }
     return null;
+  }
+
+  // Single catalog relevance gate, reused by Regular and AI search paths.
+  // These are recommendations from actual catalog facts, not inferred stock.
+  bool _matchesSharedIntent(Map<String, dynamic> data, String query) {
+    final group = _requestedCategory(query);
+    if (group == null) return true;
+    return _matchesVerifiedSearchGroup(data, group) &&
+        _matchesAdditionalCatalogClues(data, query, group) &&
+        _matchesDescriptiveShampooSize(data, query) &&
+        _matchesDescriptiveSoapSize(data, query) &&
+        _matchesDescriptiveChipsSize(data, query);
+  }
+
+  List<QueryDocumentSnapshot<Map<String, dynamic>>> _searchGroupLocally(
+    String query,
+  ) {
+    final group = _requestedCategory(query);
+    if (group == null) return [];
+    final results = <(int, QueryDocumentSnapshot<Map<String, dynamic>>)>[];
+    for (final document in _activeProducts) {
+      final data = document.data();
+      if (!_matchesSharedIntent(data, query)) continue;
+      final score = _intentSearchScore(data, query);
+      if (score <= 0) continue;
+      results.add((score, document));
+    }
+    results.sort((a, b) => b.$1.compareTo(a.$1));
+    return results.take(_maxVisibleProducts).map((entry) => entry.$2).toList();
+  }
+
+  // Unified product-type evidence for descriptive Regular + AI queries.
+  // Never classify a SKU just because a word appears in a broad department
+  // (e.g. coffee-scented shampoo, milk-flavored biscuits, or 70% alcohol).
+  // Exact product name and barcode lookups use their dedicated paths.
+  bool _matchesVerifiedSearchGroup(Map<String, dynamic> data, String group) {
+    final name = _normalizeSearchText(data['productName']);
+    final brand = _normalizeSearchText(data['brand']);
+    final category = _normalizeSearchText(data['category']);
+    if (name.isEmpty) return false;
+
+    bool has(String text, List<String> terms) =>
+        terms.any((term) => _containsSearchPhrase(text, term));
+
+    // Clear contradictory departments always outweigh promotional wording.
+    const nonFood = <String>[
+      'personal care',
+      'beauty',
+      'cosmetics',
+      'health and beauty',
+      'body care',
+      'hair care',
+      'hygiene',
+      'toiletries',
+      'household',
+      'cleaning',
+      'laundry',
+      'detergent',
+      'dishwashing',
+      'automotive',
+      'medicine',
+      'pharmacy',
+      'first aid',
+      'sanitizer',
+      'disinfectant',
+    ];
+    const foodDepartments = <String>[
+      'food',
+      'beverage',
+      'beverages',
+      'drinks',
+      'softdrink',
+      'softdrinks',
+      'snack',
+      'snacks',
+      'dairy',
+      'bakery',
+      'bread',
+      'canned',
+      'rice',
+      'grain',
+      'pasta',
+      'cooking',
+    ];
+    const dangerousNonFoods = <String>[
+      'biogenic',
+      'rubbing alcohol',
+      'ethyl alcohol',
+      'isopropyl',
+      'sanitizer',
+      'disinfectant',
+      'bleach',
+      'detergent',
+      'dishwashing',
+      'shampoo',
+      'body wash',
+      'soap',
+      'lotion',
+      'perfume',
+      'cologne',
+      'mouthwash',
+      'motor oil',
+      'cleaner',
+    ];
+
+    // A flavor is not a product type: searches for generic coffee/milk must
+    // not recommend coffee-flavored ice cream, biscuits or frozen desserts.
+    // This is intentionally limited to category-intent searches; full product
+    // names and barcode lookups still use the existing direct-search paths.
+    if (group == 'coffee' || group == 'milk' || group == 'beverages') {
+      const dessertDepartments = <String>[
+        'ice cream',
+        'icecream',
+        'frozen dessert',
+        'frozen treats',
+        'frozen snacks',
+        'frozen food',
+        'dessert',
+        'confectionery',
+        'chocolates',
+        'chocolate',
+        'candies',
+        'candy',
+        'biscuits',
+        'cookies',
+        'cookie',
+        'crackers',
+        'chips',
+        'snacks',
+        'cakes',
+        'cake',
+        'pastries',
+        'pastry',
+        'sweets',
+      ];
+      const dessertNames = <String>[
+        'ice cream',
+        'icecream',
+        'ice cream stick',
+        'gelato',
+        'popsicle',
+        'ice pop',
+        'sorbet',
+        'frozen dessert',
+        'wafer',
+        'cookies',
+        'cookie',
+        'biscuits',
+        'biscuit',
+        'crackers',
+        'cracker',
+        'chips',
+        'chocolate bar',
+        'candy',
+        'cake',
+        'pudding',
+        'crumble',
+      ];
+      if (has(category, dessertDepartments) || has(name, dessertNames)) {
+        return false;
+      }
+    }
+
+    if (<String>{
+      'beverages',
+      'softdrinks',
+      'water',
+      'juice',
+      'coffee',
+      'milk',
+    }.contains(group)) {
+      if (has(category, nonFood) || has(name, dangerousNonFoods)) return false;
+      if (group == 'beverages') return _aiIsDrinkForBeverageQuery(data);
+      const drinkTypes = <String, List<String>>{
+        'softdrinks': [
+          'softdrink',
+          'softdrinks',
+          'soft drinks',
+          'soda',
+          'cola',
+          'coke',
+          'coca cola',
+          'sprite',
+          'pepsi',
+          '7up',
+          '7 up',
+          'royal',
+          'mountain dew',
+          'rc cola',
+        ],
+        'water': [
+          'drinking water',
+          'bottled water',
+          'mineral water',
+          'purified water',
+          'water',
+          'tubig',
+        ],
+        'juice': ['juice', 'fruit juice', 'zesto', 'katas'],
+        'coffee': [
+          'coffee',
+          'kape',
+          'nescafe',
+          'kopiko',
+          'cappuccino',
+          '3 in 1',
+        ],
+        'milk': [
+          'milk',
+          'gatas',
+          'fresh milk',
+          'powdered milk',
+          'evaporated',
+          'condensed',
+          'condensada',
+          'bear brand',
+          'birch tree',
+        ],
+      };
+      final terms = drinkTypes[group] ?? const <String>[];
+      // A product type in its own title, or an accurate *specific* type
+      // category, is required; a general Beverages category is insufficient.
+      if (has(name, terms) || has(category, terms)) return true;
+      // Brand-only products can be valid when clearly classified.
+      return has(brand, terms) &&
+          has(category, const <String>[
+            'beverages',
+            'drinks',
+            'dairy',
+            'coffee',
+          ]);
+    }
+
+    if (<String>{'rice', 'salt', 'sugar', 'flour'}.contains(group)) {
+      return _matchesRegularStaple(data, group);
+    }
+    if (group == 'oil') return _matchesRegularCookingOil(data);
+    if (group == 'msg') {
+      const msgNames = <String>[
+        'vetsin',
+        'bet sin',
+        'bet-sin',
+        'monosodium glutamate',
+        'msg',
+        'aji no moto',
+      ];
+      const otherSeasonings = <String>[
+        'crispy fry',
+        'ginisa',
+        'savor',
+        'seasoning mix',
+        'oyster sauce',
+        'soy sauce',
+        'patis',
+        'fish sauce',
+        'broth cube',
+        'chicken powder',
+        'pork powder',
+        'magic sarap',
+        'garlic mix',
+        'breaded',
+        'breading',
+      ];
+      if (has(name, otherSeasonings)) return false;
+      if (has(name, msgNames) ||
+          has(category, const <String>[
+            'monosodium glutamate',
+            'msg',
+            'vetsin',
+          ])) {
+        return true;
+      }
+      // Imported catalog entries sometimes call the original MSG product
+      // simply "Ajinomoto 50g". Accept only that narrow product title shape,
+      // not every branded sauce or seasoning product.
+      final compact = name.replaceAll(' ', '');
+      final isPlainAjinomoto = RegExp(
+        r'^ajinomoto(?:\d+(?:g|gram|grams|kg|pack|sachet|sachets|pouch|pc|pcs))?$',
+      ).hasMatch(compact);
+      return isPlainAjinomoto;
+    }
+
+    // Filipino "chichirya" means savory chips here, NOT the entire Snacks
+    // department (which also contains ice cream, jelly, wafers and cookies).
+    if (group == 'chips') {
+      const forbidden = <String>[
+        'ice cream',
+        'icecream',
+        'ice cream stick',
+        'frozen dessert',
+        'gelato',
+        'popsicle',
+        'jelly',
+        'gelatin',
+        'gummy',
+        'wafer',
+        'cookies',
+        'cookie',
+        'biscuit',
+        'biscuits',
+        'cracker',
+        'crackers',
+        'chocolate',
+        'candy',
+        'candies',
+        'cake',
+        'ice pop',
+        'pudding',
+        'dessert',
+        'marshmallow',
+        'pastillas',
+      ];
+      if (has(name, forbidden)) return false;
+      // Cheese spreads and sandwich fillings are NOT savory chips.  Some
+      // imported records have a broad snacks/chips department, so product
+      // identity must override that department (including for Gemini matches).
+      // Do not exclude cheese-flavored chips such as Cheezy or Cheese Curls.
+      const nonChipSpreads = <String>[
+        'cheez whiz',
+        'cheezwhiz',
+        'cheez wiz',
+        'cheese whiz',
+        'cheese spread',
+        'cheddar spread',
+        'sandwich spread',
+        'cheese dip',
+        'cheese sauce',
+        'cheese dressing',
+        'mayonnaise',
+        'peanut butter',
+        'jam spread',
+      ];
+      if (has(name, nonChipSpreads)) return false;
+      if (has(category, const <String>[
+        'cheese spreads',
+        'sandwich spreads',
+        'dairy spreads',
+        'spreads and dips',
+        'cheese dips',
+      ]))
+        return false;
+      // General "Snacks" category is not enough evidence of savory chips.
+      const chipNames = <String>[
+        'chips',
+        'chip',
+        'chichirya',
+        'crisps',
+        'potato crisps',
+        'piattos',
+        'nova',
+        'v cut',
+        'vcut',
+        'v cut',
+        'clover',
+        'chippy',
+        'mr chips',
+        'mang juan',
+        'cracklings',
+        'cheezy',
+        'doritos',
+        'lays',
+        'roller coaster',
+        'snacku',
+        'corn curls',
+        'cheese curls',
+        'cheese puffs',
+      ];
+      final nameIsChips = has(name, chipNames);
+      final categoryIsChips = has(category, const <String>[
+        'potato chips',
+        'corn chips',
+        'savory chips',
+        'chips',
+        'chichirya',
+        'crisps',
+        'corn snacks',
+      ]);
+      // Avoid a dessert SKU just because its broad category says Snacks.
+      return nameIsChips || categoryIsChips;
+    }
+
+    // Grocery type evidence: broad household and pantry departments cannot
+    // establish that a product is an egg, pepper, or cosmetic/body powder.
+    if (group == 'eggs') {
+      if (has(name, const <String>[
+        'eggplant',
+        'egg noodles',
+        'egg biscuit',
+        'egg cookie',
+        'egg sandwich',
+        'egg flavor',
+        'egg flavored',
+      ]))
+        return false;
+      return has(name, const <String>[
+            'egg',
+            'eggs',
+            'itlog',
+            'chicken egg',
+            'duck egg',
+            'quail egg',
+            'balut',
+            'penoy',
+          ]) ||
+          has(category, const <String>[
+            'fresh eggs',
+            'chicken eggs',
+            'duck eggs',
+            'quail eggs',
+          ]);
+    }
+    if (group == 'pepper') {
+      if (has(name, const <String>[
+        'bell pepper',
+        'chili pepper',
+        'pepper sauce',
+        'pepper flavored',
+        'pepper flavor',
+        'peppermint',
+        'pepperoni',
+      ]))
+        return false;
+      return has(name, const <String>[
+            'paminta',
+            'black pepper',
+            'white pepper',
+            'ground pepper',
+            'peppercorn',
+            'whole pepper',
+            'pepper powder',
+            'pepper black',
+            'pepper ground',
+            'paminta',
+          ]) ||
+          has(category, const <String>[
+            'black pepper',
+            'ground pepper',
+            'whole pepper',
+            'paminta',
+          ]);
+    }
+    if (group == 'bodypowder') {
+      if (has(name, const <String>[
+        'milk powder',
+        'powdered milk',
+        'washing powder',
+        'laundry powder',
+        'detergent powder',
+        'coffee powder',
+        'chocolate powder',
+        'baking powder',
+        'seasoning powder',
+        'powdered juice',
+      ]))
+        return false;
+      return has(name, const <String>[
+            'baby powder',
+            'body powder',
+            'face powder',
+            'talcum powder',
+            'talc powder',
+            'prickly heat powder',
+            'pulbos',
+            'pulbo',
+            'johnsons powder',
+            'johnson s powder',
+          ]) ||
+          has(category, const <String>[
+            'body powder',
+            'face powder',
+            'baby powder',
+            'talcum powder',
+            'cosmetic powder',
+          ]) ||
+          (has(name, const <String>['powder', 'pulbos', 'talc']) &&
+              has(category, const <String>[
+                'personal care',
+                'baby care',
+                'body care',
+                'beauty',
+                'cosmetics',
+                'skin care',
+                'hygiene',
+              ]));
+    }
+
+    if (group == 'wipes') {
+      return (has(name, const <String>[
+                'wet wipes',
+                'baby wipes',
+                'wipes',
+                'wet tissue',
+                'wet tissues',
+                'baby tissue',
+              ]) ||
+              has(category, const <String>[
+                'wet wipes',
+                'baby wipes',
+                'wipes',
+              ])) &&
+          !has(name, const <String>[
+            'dry tissue',
+            'facial tissue',
+            'toilet paper',
+            'diaper',
+          ]);
+    }
+    if (group == 'firstaidalcohol') {
+      if (has(name, const <String>[
+        'beer',
+        'wine',
+        'rhum',
+        'gin',
+        'whiskey',
+        'vodka',
+        'alcohol free',
+        'alcoholic beverage',
+        'mouthwash',
+        'perfume',
+        'cologne',
+      ]))
+        return false;
+      final medicinal =
+          has(name, const <String>[
+            'rubbing alcohol',
+            'ethyl alcohol',
+            'isopropyl alcohol',
+            'isopropanol',
+            'biogenic alcohol',
+            'biogenic alc',
+            'green cross alcohol',
+            'alcohol 70',
+            'alcohol 40',
+            'alcohol 75',
+            'alc 70',
+            'alc 40',
+          ]) ||
+          has(category, const <String>[
+            'rubbing alcohol',
+            'first aid alcohol',
+            'ethyl alcohol',
+            'isopropyl alcohol',
+          ]);
+      return medicinal ||
+          (has(name, const <String>['alcohol']) &&
+              has(category, const <String>[
+                'first aid',
+                'hygiene',
+                'personal care',
+                'medical',
+                'pharmacy',
+                'health',
+              ]));
+    }
+    if (group == 'seasoning') {
+      return has(name, const <String>[
+            'seasoning',
+            'magic sarap',
+            'ginisa mix',
+            'vetsin',
+            'ajinomoto',
+            'msg',
+            'paminta',
+            'ground pepper',
+            'stock cube',
+            'broth cube',
+            'sinigang mix',
+            'knorr cubes',
+            'mama sita',
+          ]) ||
+          has(category, const <String>[
+            'seasoning mixes',
+            'spices',
+            'seasonings',
+            'cooking seasonings',
+          ]);
+    }
+
+    const types = <String, List<String>>{
+      'bathsoap': [
+        'bath soap',
+        'body soap',
+        'bar soap',
+        'sabon panligo',
+        'sabon pangligo',
+        'body wash',
+        'safeguard',
+        'dove soap',
+      ],
+      'laundry': [
+        'detergent',
+        'laundry soap',
+        'washing powder',
+        'fabric conditioner',
+        'fabcon',
+        'panlaba',
+        'panglaba',
+        'downy',
+        'surf',
+        'ariel',
+        'tide',
+      ],
+      'dishwashing': [
+        'dishwashing',
+        'dish soap',
+        'panghugas ng plato',
+        'dishwashing liquid',
+      ],
+      'shampoo': [
+        'shampoo',
+        'shampo',
+        'hair shampoo',
+        'sunsilk',
+        'head and shoulders',
+        'head shoulders',
+        'pantene',
+        'clear shampoo',
+        'dove shampoo',
+        'palmolive shampoo',
+      ],
+      'toothpaste': ['toothpaste', 'colgate', 'closeup', 'pasta ng ngipin'],
+      'cleaning': [
+        'cleaner',
+        'disinfectant',
+        'bleach',
+        'zonrox',
+        'floor cleaner',
+        'bathroom cleaner',
+      ],
+      'diapers': ['diaper', 'diapers', 'pampers', 'lampin'],
+      'noodles': [
+        'noodles',
+        'pancit canton',
+        'instant noodles',
+        'pancit',
+        'mami',
+        'bihon',
+        'sotanghon',
+      ],
+      'canned': [
+        'canned goods',
+        'canned',
+        'de lata',
+        'delata',
+        'sardines',
+        'sardinas',
+        'corned beef',
+        'tuna',
+        'meat loaf',
+      ],
+      'snacks': [
+        'snack',
+        'snacks',
+        'chips',
+        'crackers',
+        'cracker',
+        'biscuit',
+        'biskwit',
+        'cookies',
+        'chichirya',
+      ],
+      'bread': ['bread', 'tinapay', 'loaf bread', 'pandesal'],
+      'condiments': [
+        'condiment',
+        'condiments',
+        'toyo',
+        'soy sauce',
+        'suka',
+        'vinegar',
+        'patis',
+        'fish sauce',
+        'ketchup',
+      ],
+      'eggs': ['egg', 'eggs', 'itlog'],
+    };
+    if (group == 'soapgeneral') {
+      // A general soap request accepts bath, laundry and dish soaps, but
+      // not shampoo, toothpaste, snacks or mere soap-scented items.
+      if (has(category, foodDepartments)) return false;
+      if (has(name, const <String>[
+        'shampoo',
+        'conditioner',
+        'toothpaste',
+        'soap dish',
+        'soap holder',
+      ]))
+        return false;
+      return has(name, const <String>[
+            'soap',
+            'sabon',
+            'body wash',
+            'bath bar',
+            'cleansing bar',
+            'laundry bar',
+            'dishwashing bar',
+            'safeguard',
+            'silka',
+            'kojic',
+            'perla',
+            'bioderm',
+          ]) ||
+          has(category, const <String>[
+            'soap',
+            'bath soap',
+            'body soap',
+            'bar soap',
+            'laundry soap',
+            'dish soap',
+            'body cleansing',
+            'bath bar',
+          ]);
+    }
+    final terms = types[group];
+    if (terms == null) return true; // Respect existing other category rules.
+    final householdGroup = <String>{
+      'bathsoap',
+      'laundry',
+      'dishwashing',
+      'shampoo',
+      'toothpaste',
+      'cleaning',
+      'diapers',
+    }.contains(group);
+    if (householdGroup && has(category, foodDepartments)) return false;
+    if (!householdGroup && has(category, nonFood)) return false;
+    // Avoid misleading category-only hits in a mixed broad department.
+    final actualTypeInName = has(name, terms);
+    final specificCategory = has(category, terms);
+    if (group == 'laundry') {
+      if (has(name, const <String>[
+        'dishwashing',
+        'dish soap',
+        'shampoo',
+        'body wash',
+        'fabric spray',
+        'motor oil',
+      ]))
+        return false;
+      return actualTypeInName ||
+          specificCategory ||
+          (has(name, const <String>[
+                'ariel',
+                'surf',
+                'tide',
+                'breeze',
+                'wings',
+                'champion',
+                'calla',
+                'downy',
+                'del',
+                'bonux',
+                'speed',
+              ]) &&
+              has(category, const <String>[
+                'laundry',
+                'detergent',
+                'fabric care',
+                'household cleaning',
+              ]));
+    }
+    if (group == 'dishwashing') {
+      if (has(name, const <String>[
+        'body soap',
+        'bath soap',
+        'laundry soap',
+        'dish rack',
+        'plate',
+        'food',
+        'juice',
+      ]))
+        return false;
+      return actualTypeInName ||
+          specificCategory ||
+          (has(name, const <String>['joy', 'smart dishwashing', 'axion']) &&
+              has(category, const <String>['dish', 'household', 'cleaning']));
+    }
+    if (group == 'shampoo') {
+      if (has(name, const <String>['car shampoo', 'shampoo bar for pets']) ||
+          has(category, const <String>[
+            'automotive',
+            'pet care',
+            'pet shampoo',
+          ])) {
+        return false;
+      }
+      // Some actual shampoo SKUs only carry their brand/variant in their
+      // title; use an explicitly shampoo-labelled category for those SKUs.
+      // 'Personal Care' by itself is not sufficient evidence.
+      return actualTypeInName ||
+          specificCategory ||
+          (has(category, const <String>['hair care', 'hair shampoo']) &&
+              has(name, const <String>[
+                'pantene',
+                'sunsilk',
+                'clear',
+                'head shoulders',
+                'head and shoulders',
+              ]));
+    }
+    if (group == 'bathsoap') {
+      return actualTypeInName ||
+          specificCategory ||
+          (has(category, const <String>['personal care', 'bath', 'hygiene']) &&
+              has(name, const <String>[
+                'safeguard',
+                'silka',
+                'bioderm',
+                'kojic',
+              ]));
+    }
+    if (!actualTypeInName && !specificCategory) return false;
+    return true;
   }
 
   // Volumes are taken only from explicit product name/unit fields. Unknown
@@ -1140,6 +2359,140 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     return largest;
   }
 
+  // Dry goods and soap bars usually list grams rather than milliliters.
+  // Use the declared package size only; never infer size from stock count.
+  double? _productWeightGrams(Map<String, dynamic> data) {
+    final text = '${data['productName'] ?? ''} ${data['unit'] ?? ''}'
+        .toLowerCase();
+    final matches = RegExp(
+      r'(\d+(?:[.,]\d+)?)\s*(kg|kilogram|kilograms|g|gram|grams)\b',
+    ).allMatches(text);
+    double? largest;
+    for (final match in matches) {
+      final amount = double.tryParse(
+        (match.group(1) ?? '').replaceAll(',', '.'),
+      );
+      if (amount == null) continue;
+      final unit = match.group(2) ?? '';
+      final grams = unit.startsWith('kg') || unit.startsWith('kilo')
+          ? amount * 1000
+          : amount;
+      if (largest == null || grams > largest) largest = grams;
+    }
+    return largest;
+  }
+
+  // Hard size restriction for descriptive shampoo searches. Sachets may have
+  // an unknown size or a combined pack volume, so exclude those explicitly.
+  // Specific product-name and barcode lookups are not size-intent queries.
+  bool _matchesDescriptiveShampooSize(
+    Map<String, dynamic> data,
+    String rawQuery,
+  ) {
+    final query = _normalizeSearchText(rawQuery);
+    if (_requestedCategory(query) != 'shampoo') return true;
+    final asksLarge = const <String>[
+      'malaki',
+      'malaking',
+      'large',
+      'big',
+      'family size',
+    ].any((word) => _containsSearchPhrase(query, word));
+    final asksSmall = const <String>[
+      'maliit',
+      'small',
+      'mini',
+      'sachet',
+    ].any((word) => _containsSearchPhrase(query, word));
+    if (!asksLarge && !asksSmall) return true;
+
+    final name = _normalizeSearchText(data['productName']);
+    final unit = _normalizeSearchText(data['unit']);
+    final packaging = '$name $unit';
+    final isSachet = const <String>[
+      'sachet',
+      'sachets',
+      'sachet pack',
+      'tingi',
+      'pouch 10',
+      'pouch 12',
+    ].any((word) => _containsSearchPhrase(packaging, word));
+    final volumeMl = _productVolumeMl(data);
+    if (asksLarge) {
+      // Require an identifiable bottle-sized volume; unknown-size products
+      // cannot honestly be described as 200 mL+ shampoos.
+      return !isSachet && volumeMl != null && volumeMl >= 200;
+    }
+    // For a small-size request, avoid returning known 200 mL+ bottles.
+    return isSachet || (volumeMl != null && volumeMl < 200);
+  }
+
+  // Apply basic declared-size consistency to general soap searches.
+  // Unlike shampoo, soap may be listed in grams (bars) or milliliters (liquid).
+  // The request without a size word remains unrestricted.
+  bool _matchesDescriptiveSoapSize(Map<String, dynamic> data, String rawQuery) {
+    final query = _normalizeSearchText(rawQuery);
+    if (_requestedCategory(query) != 'soapgeneral' &&
+        _requestedCategory(query) != 'bathsoap')
+      return true;
+    final asksLarge = const <String>[
+      'malaki',
+      'malaking',
+      'large',
+      'big',
+      'family size',
+    ].any((word) => _containsSearchPhrase(query, word));
+    final asksSmall = const <String>[
+      'maliit',
+      'small',
+      'mini',
+      'sachet',
+    ].any((word) => _containsSearchPhrase(query, word));
+    if (!asksLarge && !asksSmall) return true;
+    final grams = _productWeightGrams(data);
+    final volume = _productVolumeMl(data);
+    final packaging = _normalizeSearchText(
+      '${data['productName'] ?? ''} ${data['unit'] ?? ''}',
+    );
+    final sachet = _containsSearchPhrase(packaging, 'sachet');
+    if (asksLarge) {
+      if (sachet) return false;
+      // Unknown sizes must not be labeled large by the search.
+      return (grams != null && grams >= 150) ||
+          (volume != null && volume >= 200);
+    }
+    // Small soaps: common small bars or travel/sachet liquid soap.
+    if (sachet) return true;
+    return (grams != null && grams <= 150) || (volume != null && volume <= 200);
+  }
+
+  // Size intent for savory chips is in grams, not beverage milliliters.
+  // 60 g is a practical search cutoff for a larger single snack pack; it is
+  // NOT a universal merchandising standard. Unknown sizes are not guessed.
+  bool _matchesDescriptiveChipsSize(
+    Map<String, dynamic> data,
+    String rawQuery,
+  ) {
+    final query = _normalizeSearchText(rawQuery);
+    if (_requestedCategory(query) != 'chips') return true;
+    final asksLarge = const <String>[
+      'malaki',
+      'malaking',
+      'large',
+      'big',
+      'family size',
+    ].any((word) => _containsSearchPhrase(query, word));
+    final asksSmall = const <String>[
+      'maliit',
+      'small',
+      'mini',
+    ].any((word) => _containsSearchPhrase(query, word));
+    if (!asksLarge && !asksSmall) return true;
+    final grams = _productWeightGrams(data);
+    if (grams == null) return false;
+    return asksLarge ? grams >= 60 : grams <= 40;
+  }
+
   // EÜ MART's local matching complements Gemini; the cashier chooses the
   // final product. Returns 0 when category/size contradict the request.
   int _intentSearchScore(Map<String, dynamic> data, String rawQuery) {
@@ -1147,13 +2500,38 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     final group = _requestedCategory(query);
     if (group == null) return 0;
 
+    if (!_matchesSharedIntent(data, rawQuery)) return 0;
+
+    // Shared by Regular and AI search: descriptive drink requests must not
+    // score rubbing alcohol, sanitizers or other non-beverage catalog items.
+    // Explicit product names/barcodes remain searchable through their own paths.
+    if (group == 'beverages' && !_aiIsDrinkForBeverageQuery(data)) {
+      return 0;
+    }
+
     final searchable = _normalizeSearchText(
       '${data['productName'] ?? ''} ${data['category'] ?? ''} '
       '${data['brand'] ?? ''} ${data['unit'] ?? ''} '
       '${data['aliases'] ?? data['searchAliases'] ?? ''}',
     );
     final terms = _categoryWords[group] ?? const <String>[];
-    if (!terms.any((term) => _containsSearchPhrase(searchable, term))) {
+    // The verified type classifier already checks category/name/brand.
+    // Do not discard valid brand-only soap or shampoo SKUs merely because
+    // their titles omit the English product-type keyword.
+    if (!terms.any((term) => _containsSearchPhrase(searchable, term)) &&
+        group != 'soapgeneral' &&
+        group != 'bathsoap' &&
+        group != 'shampoo' &&
+        group != 'chips' &&
+        group != 'msg' &&
+        group != 'eggs' &&
+        group != 'pepper' &&
+        group != 'bodypowder' &&
+        group != 'oil' &&
+        group != 'laundry' &&
+        group != 'wipes' &&
+        group != 'firstaidalcohol' &&
+        group != 'seasoning') {
       return 0;
     }
 
@@ -1185,8 +2563,43 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
       'sachet',
     ].any((phrase) => _containsSearchPhrase(query, phrase));
     final volume = _productVolumeMl(data);
-    if (asksLarge && volume != null && volume < 750) return 0;
-    if (asksSmall && volume != null && volume > 500) return 0;
+    if (group != 'shampoo' &&
+        group != 'soapgeneral' &&
+        group != 'bathsoap' &&
+        group != 'chips' &&
+        asksLarge &&
+        volume != null &&
+        volume < 750) {
+      return 0;
+    }
+    if (group != 'shampoo' &&
+        group != 'soapgeneral' &&
+        group != 'bathsoap' &&
+        group != 'chips' &&
+        asksSmall &&
+        volume != null &&
+        volume > 500) {
+      return 0;
+    }
+    final grams = _productWeightGrams(data);
+    if (group != 'soapgeneral' &&
+        group != 'bathsoap' &&
+        group != 'chips' &&
+        volume == null &&
+        asksLarge &&
+        grams != null &&
+        grams < 400) {
+      return 0;
+    }
+    if (group != 'soapgeneral' &&
+        group != 'bathsoap' &&
+        group != 'chips' &&
+        volume == null &&
+        asksSmall &&
+        grams != null &&
+        grams > 250) {
+      return 0;
+    }
 
     // Exact size requests are restrictive, not just a soft ranking hint.
     final sizeQuery = RegExp(
@@ -1208,6 +2621,48 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     return (asksLarge || asksSmall || sizeQuery != null)
         ? (volume == null ? 45 : 125)
         : 100;
+  }
+
+  // Shared descriptive qualifiers for Regular and AI searches.
+  bool _matchesAdditionalCatalogClues(
+    Map<String, dynamic> data,
+    String rawQuery,
+    String group,
+  ) {
+    final query = _normalizeSearchText(rawQuery);
+    final name = _normalizeSearchText(data['productName']);
+    final unit = _normalizeSearchText(data['unit']);
+    if (group == 'laundry' &&
+        (query.contains('sachet') ||
+            query.contains('pakete') ||
+            query.contains('tingi'))) {
+      final grams = _productWeightGrams(data);
+      final volume = _productVolumeMl(data);
+      final isSachet = <String>[
+        'sachet',
+        'sachets',
+        'pouch',
+        'pack',
+        'pakete',
+        'sachet twin pack',
+      ].any((term) => _containsSearchPhrase('$name $unit', term));
+      if (!isSachet &&
+          (grams == null || grams > 150) &&
+          (volume == null || volume > 150))
+        return false;
+    }
+    if (group == 'oil' &&
+        (query.contains('bote') || query.contains('bottle'))) {
+      final packaging = '$name $unit';
+      final ml = _productVolumeMl(data);
+      if (!_containsSearchPhrase(packaging, 'bote') &&
+          !_containsSearchPhrase(packaging, 'bottle') &&
+          ml == null &&
+          !RegExp(r'\b(?:1|2|3|5)\s*l\b').hasMatch(packaging)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   // Regular Search only: distinguish the actual staple ingredient from
@@ -1401,6 +2856,7 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
   bool _matchesRegularCookingOil(Map<String, dynamic> data) {
     final name = _normalizeSearchText(data['productName']);
     final category = _normalizeSearchText(data['category']);
+    final unit = _normalizeSearchText(data['unit']);
     final typeText = '$name $category';
 
     // Prevent an ingredient/packing-liquid mention from qualifying canned
@@ -1450,7 +2906,26 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
       'rice bran oil',
       'peanut oil',
     ];
-    return edibleOilNames.any((type) => _containsSearchPhrase(name, type));
+    if (edibleOilNames.any((type) => _containsSearchPhrase(name, type))) {
+      return true;
+    }
+    // Some store records label branded oil bottles simply as "Oil 1L"
+    // or "Mantika Bote", with the specific cooking oil type in category.
+    final explicitlyEdible = <String>[
+      'cooking oil',
+      'edible oil',
+      'vegetable oil',
+      'canola oil',
+      'palm oil',
+      'coconut oil',
+      'sunflower oil',
+      'corn oil',
+    ].any((term) => _containsSearchPhrase(category, term));
+    return _containsSearchPhrase(name, 'mantika') ||
+        (explicitlyEdible &&
+            (name.isNotEmpty ||
+                unit.contains('bottle') ||
+                unit.contains('bote')));
   }
 
   // Scores local product relevance using exact matches, aliases, incomplete words, and conservative typo tolerance.
@@ -1461,6 +2936,26 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     final data = document.data();
     final query = _normalizeSearchText(_query);
     if (query.isEmpty) return 0;
+
+    final requestedGroup = _requestedCategory(query);
+    if (requestedGroup != null &&
+        (!_matchesVerifiedSearchGroup(data, requestedGroup) ||
+            !_matchesAdditionalCatalogClues(data, _query, requestedGroup))) {
+      return 0;
+    }
+    if (!_matchesDescriptiveShampooSize(data, _query) ||
+        !_matchesDescriptiveSoapSize(data, _query) ||
+        !_matchesDescriptiveChipsSize(data, _query))
+      return 0;
+
+    // Enforce the same beverage classification in Regular Search's local
+    // scoring/fuzzy path as in AI Search. Without this guard, a broad
+    // category or alias could reintroduce non-drink products after the
+    // initial intent score correctly rejected them.
+    if (_requestedCategory(query) == 'beverages' &&
+        !_aiIsDrinkForBeverageQuery(data)) {
+      return 0;
+    }
 
     if (!strictProductWords) {
       final intentScore = _intentSearchScore(data, query);
@@ -1846,11 +3341,179 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     return _intentSearchScore(product, _aiQueryWithoutMeasurements(rawQuery));
   }
 
+  // Beverage-only safety gate for descriptive AI requests such as
+  // "maliit na inumin". A similar word, a liquid unit, or an incorrect broad
+  // category must never qualify rubbing alcohol or cleaning products as drinks.
+  // This gate applies only to AI search, not regular named-product lookup.
+  bool _aiIsDrinkForBeverageQuery(Map<String, dynamic> data) {
+    final name = _normalizeSearchText(data['productName']);
+    final category = _normalizeSearchText(data['category']);
+    final brand = _normalizeSearchText(data['brand']);
+    final productText = '$name $brand';
+    final fullText = '$name $brand $category';
+
+    if (name.isEmpty) return false;
+
+    // Explicit non-food product types override an accidental category match.
+    const nonDrinkTerms = <String>[
+      'alcohol',
+      'biogenic',
+      'isopropyl',
+      'ethyl alcohol',
+      'rubbing alcohol',
+      'sanitizer',
+      'disinfectant',
+      'antiseptic',
+      'bleach',
+      'cleaner',
+      'cleaning',
+      'detergent',
+      'dishwashing',
+      'soap',
+      'shampoo',
+      'conditioner',
+      'perfume',
+      'cologne',
+      'lotion',
+      'mouthwash',
+      'hand wash',
+      'handwash',
+      'insecticide',
+      'pesticide',
+      'motor oil',
+      'lubricant',
+    ];
+    if (nonDrinkTerms.any((term) => _containsSearchPhrase(fullText, term))) {
+      return false;
+    }
+
+    // Coffee/milk-flavored desserts are not beverages, even if their names
+    // mention a drink ingredient or a generic beverage department is assigned.
+    const nonDrinkFoods = <String>[
+      'ice cream',
+      'icecream',
+      'gelato',
+      'popsicle',
+      'ice pop',
+      'frozen dessert',
+      'frozen treats',
+      'crumble',
+      'wafer',
+      'cookies',
+      'cookie',
+      'biscuit',
+      'biscuits',
+      'cracker',
+      'crackers',
+      'chips',
+      'candy',
+      'cake',
+      'chocolate bar',
+      'confectionery',
+    ];
+    if (nonDrinkFoods.any(
+      (term) =>
+          _containsSearchPhrase(name, term) ||
+          _containsSearchPhrase(category, term),
+    )) {
+      return false;
+    }
+
+    // Prefer catalog classification. A product sold as a drink can have a
+    // brand-only name, so its accurate beverage category is useful evidence.
+    const beverageCategories = <String>[
+      'beverage',
+      'beverages',
+      'softdrink',
+      'softdrinks',
+      'soft drinks',
+      'drinks',
+      'drinking water',
+      'bottled water',
+      'water',
+      'juice',
+      'coffee',
+      'tea',
+      'milk',
+      'energy drink',
+      'sports drink',
+      'refreshments',
+    ];
+    if (beverageCategories.any(
+      (term) => _containsSearchPhrase(category, term),
+    )) {
+      return true;
+    }
+
+    // If a product is uncategorized, require a recognizable drink identity
+    // in its actual name or brand, not just a volume such as 150 ml.
+    const beverageNames = <String>[
+      'water',
+      'juice',
+      'softdrink',
+      'softdrinks',
+      'soda',
+      'cola',
+      'coca cola',
+      'coke',
+      'sprite',
+      'pepsi',
+      '7up',
+      '7 up',
+      'royal',
+      'mountain dew',
+      'rc cola',
+      'tea',
+      'iced tea',
+      'coffee',
+      'milk',
+      'milk tea',
+      'energy drink',
+      'sports drink',
+      'c2',
+      'zesto',
+      'gatorade',
+      'pocari',
+      'yakult',
+    ];
+    return beverageNames.any(
+      (term) => _containsSearchPhrase(productText, term),
+    );
+  }
+
   // AI-only constraints: catalog facts are checked before/after Gemini.
   // Standard product search, scanner and checkout are not affected.
   bool _aiProductFitsClues(Map<String, dynamic> data, String rawQuery) {
     final query = _normalizeSearchText(rawQuery);
     final rawLowerQuery = rawQuery.toLowerCase();
+
+    final requestedGroup = _requestedCategory(query);
+    final exactCatalogName = _normalizeSearchText(data['productName']) == query;
+    final exactCatalogBarcode =
+        (data['barcode'] ?? '').toString().trim().toLowerCase() ==
+        rawQuery.trim().toLowerCase();
+    if (requestedGroup != null &&
+        !exactCatalogName &&
+        !exactCatalogBarcode &&
+        !_matchesSharedIntent(data, rawQuery)) {
+      return false;
+    }
+    if (!exactCatalogName &&
+        !exactCatalogBarcode &&
+        (!_matchesDescriptiveShampooSize(data, rawQuery) ||
+            !_matchesDescriptiveSoapSize(data, rawQuery) ||
+            !_matchesDescriptiveChipsSize(data, rawQuery))) {
+      return false;
+    }
+
+    // Explicit broad requests for an inumin must never show medicinal,
+    // cosmetic, cleaning, or other non-drink goods, even if Gemini picks
+    // their IDs or a stale AI cache/fallback suggests them.
+    if (_requestedCategory(query) == 'beverages' &&
+        !_aiIsDrinkForBeverageQuery(data)) {
+      return false;
+    }
+
     final price = (data['sellingPrice'] as num?)?.toDouble();
     final maxPrice = RegExp(
       r'(?:below|under|less than|maximum|max|hanggang|budget|di lalagpas sa|hindi lalagpas sa)\s*(?:ng|na|sa)?\s*(?:p|php|peso|pesos)?\s*(\d+(?:\.\d+)?)',
@@ -1924,8 +3587,41 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
       'small',
       'mini',
     ].any((word) => _containsSearchPhrase(query, word));
-    if (asksLarge && volume != null && volume < 750) return false;
-    if (asksSmall && volume != null && volume > 500) return false;
+    if (requestedGroup != 'shampoo' &&
+        requestedGroup != 'soapgeneral' &&
+        requestedGroup != 'bathsoap' &&
+        requestedGroup != 'chips' &&
+        asksLarge &&
+        volume != null &&
+        volume < 750)
+      return false;
+    if (requestedGroup != 'shampoo' &&
+        requestedGroup != 'soapgeneral' &&
+        requestedGroup != 'bathsoap' &&
+        requestedGroup != 'chips' &&
+        asksSmall &&
+        volume != null &&
+        volume > 500)
+      return false;
+    final grams = _productWeightGrams(data);
+    if (requestedGroup != 'soapgeneral' &&
+        requestedGroup != 'bathsoap' &&
+        requestedGroup != 'chips' &&
+        volume == null &&
+        asksLarge &&
+        grams != null &&
+        grams < 400) {
+      return false;
+    }
+    if (requestedGroup != 'soapgeneral' &&
+        requestedGroup != 'bathsoap' &&
+        requestedGroup != 'chips' &&
+        volume == null &&
+        asksSmall &&
+        grams != null &&
+        grams > 250) {
+      return false;
+    }
 
     // Negative requests must not return the explicitly excluded type.
     final nameAndCategory = _normalizeSearchText(
@@ -3070,8 +4766,21 @@ $productLines
                                       if (value != null &&
                                           value.trim().isNotEmpty) {
                                         lookUpBarcode(value);
-                                        break;
+                                        return;
                                       }
+                                    }
+                                    // Some scanner plugins emit a detection
+                                    // with no decoded value. Treat this as an
+                                    // unreadable capture, not an unregistered
+                                    // product lookup.
+                                    if (capture.barcodes.isNotEmpty &&
+                                        dialogContext.mounted) {
+                                      setDialogState(() {
+                                        lookupMessage =
+                                            'UNABLE TO READ BARCODE: No usable barcode data was decoded. '
+                                            'Try scanning again or search by product name.';
+                                        lookedUpProduct = null;
+                                      });
                                     }
                                   },
                                   errorBuilder: (context, error) {
@@ -3191,6 +4900,27 @@ $productLines
                             ],
                           ),
                         ),
+                      if (product == null) ...[
+                        const SizedBox(height: 8),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: TextButton.icon(
+                            onPressed: processing
+                                ? null
+                                : () => setDialogState(() {
+                                    // Explicit manual fallback when a damaged
+                                    // barcode cannot trigger onDetect at all.
+                                    lookupMessage =
+                                        'UNABLE TO READ BARCODE: The scanner could not decode the label. '
+                                        'Please scan again or use manual product search.';
+                                    lookedUpProduct = null;
+                                    detected = false;
+                                  }),
+                            icon: const Icon(Icons.report_problem_outlined),
+                            label: const Text('Barcode unreadable?'),
+                          ),
+                        ),
+                      ],
                       if (lookupMessage != null) ...[
                         const SizedBox(height: 10),
                         Text(
@@ -3760,7 +5490,8 @@ $productLines
         '$hour:$minute $period';
   }
 
-  // Restores a held cart after rechecking current product availability and stock.
+  // Restores held items using current SERVER product data. Price/promo changes
+  // require cashier confirmation; unavailable stock or expired products stay blocked.
   Future<bool> _resumeHeldTransaction(
     QueryDocumentSnapshot<Map<String, dynamic>> heldDocument,
     List<QueryDocumentSnapshot<Map<String, dynamic>>> products,
@@ -3768,127 +5499,193 @@ $productLines
     if (_cart.isNotEmpty) {
       final replace = await showDialog<bool>(
         context: context,
-        builder: (dialogContext) {
-          // Handles the alert dialog logic used by this module.
-          return AlertDialog(
-            title: const Text('Replace Current Cart?'),
-            content: const Text(
-              'Resuming this transaction will replace '
-              'the products currently in the cart.',
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Replace Current Cart?'),
+          content: const Text(
+            'Resuming this transaction will replace '
+            'the products currently in the cart.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Cancel'),
             ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(dialogContext, false),
-                child: const Text('Cancel'),
-              ),
-              ElevatedButton(
-                onPressed: () => Navigator.pop(dialogContext, true),
-                child: const Text('REPLACE CART'),
-              ),
-            ],
-          );
-        },
+            ElevatedButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('REPLACE CART'),
+            ),
+          ],
+        ),
       );
-
-      if (replace != true) return false;
+      if (replace != true || !mounted) return false;
     }
 
     final data = heldDocument.data();
     final rawItems = data['items'] as List<dynamic>? ?? <dynamic>[];
-
-    final productsById = {for (final product in products) product.id: product};
-
     final restored = <String, _CartItem>{};
     final unavailable = <String>[];
+    final priceChanges = <String>[];
 
-    for (final rawItem in rawItems) {
-      if (rawItem is! Map) continue;
+    try {
+      // Do not reuse the POS catalog snapshot: it may predate stock/price edits.
+      for (final rawItem in rawItems) {
+        if (rawItem is! Map) continue;
+        final item = Map<String, dynamic>.from(rawItem);
+        final productId = (item['productId'] ?? '').toString();
+        if (productId.isEmpty) continue;
 
-      final item = Map<String, dynamic>.from(rawItem);
-      final productId = (item['productId'] ?? '').toString();
+        final currentProduct = await FirebaseFirestore.instance
+            .collection('products')
+            .doc(productId)
+            .get(const GetOptions(source: Source.server));
+        if (!mounted) return false;
+        if (!currentProduct.exists) {
+          unavailable.add(
+            (item['productName'] ?? 'Unknown Product').toString(),
+          );
+          continue;
+        }
 
-      final currentProduct = productsById[productId];
+        final currentData = currentProduct.data() ?? <String, dynamic>{};
+        final productName =
+            (currentData['productName'] ?? item['productName'] ?? 'Product')
+                .toString();
+        final reason = _productSaleBlockReason(currentData);
+        if (reason != null) {
+          unavailable.add(reason);
+          continue;
+        }
 
-      if (currentProduct == null ||
-          currentProduct.data()['isActive'] == false) {
-        unavailable.add((item['productName'] ?? 'Unknown Product').toString());
-        continue;
-      }
+        final currentStock = (currentData['stock'] as num?)?.toInt() ?? 0;
+        final quantity = (item['quantity'] as num?)?.toInt() ?? 1;
+        if (quantity <= 0 || currentStock < quantity) {
+          unavailable.add(
+            '$productName (needs $quantity, stock $currentStock)',
+          );
+          continue;
+        }
 
-      final currentData = currentProduct.data();
-      final reason = _productSaleBlockReason(currentData);
-      if (reason != null) {
-        unavailable.add(reason);
-        continue;
-      }
-      final currentStock = (currentData['stock'] as num?)?.toInt() ?? 0;
+        final regularPrice =
+            (currentData['sellingPrice'] as num?)?.toDouble() ?? 0;
+        if (regularPrice <= 0 || !regularPrice.isFinite) {
+          unavailable.add('$productName (invalid selling price)');
+          continue;
+        }
+        final promoActive = _isPromoCurrentlyActive(currentData);
+        final promoType = promoActive
+            ? (currentData['promoType'] ?? '').toString()
+            : '';
+        final promoLabel = promoActive
+            ? (currentData['promoLabel'] ?? promoType).toString()
+            : '';
+        final promoPrice = promoActive
+            ? (currentData['promoPrice'] as num?)?.toDouble()
+            : null;
+        final currentPrice =
+            promoActive &&
+                promoType != 'Buy 1 Take 1' &&
+                promoPrice != null &&
+                promoPrice > 0 &&
+                promoPrice < regularPrice
+            ? promoPrice
+            : regularPrice;
+        final savedPrice = (item['price'] as num?)?.toDouble() ?? 0;
+        final oldPromo = item['promoActive'] == true;
+        final savedPromoType = (item['promoType'] ?? '').toString();
+        final priceOrPromoChanged =
+            (currentPrice - savedPrice).abs() > 0.001 ||
+            oldPromo != promoActive ||
+            (promoActive && savedPromoType != promoType);
+        if (priceOrPromoChanged) {
+          priceChanges.add(
+            '$productName: ₱${savedPrice.toStringAsFixed(2)} → '
+            '₱${currentPrice.toStringAsFixed(2)}'
+            '${oldPromo != promoActive || savedPromoType != promoType ? ' (promotion updated)' : ''}',
+          );
+        }
 
-      final requestedQuantity = (item['quantity'] as num?)?.toInt() ?? 1;
-
-      if (currentStock < requestedQuantity) {
-        unavailable.add(
-          '${(item['productName'] ?? 'Unknown Product')} '
-          '(needs $requestedQuantity, stock $currentStock)',
+        // The checkout transaction also validates current stock and price
+        // atomically before charging and deducting any inventory.
+        restored[productId] = _CartItem(
+          productId: productId,
+          productName: productName,
+          barcode: (currentData['barcode'] ?? item['barcode'] ?? '').toString(),
+          unit: (currentData['unit'] ?? item['unit'] ?? '').toString(),
+          price: currentPrice,
+          regularPrice: regularPrice,
+          availableStock: currentStock,
+          promoActive: promoActive,
+          promoType: promoType,
+          promoLabel: promoLabel,
+          quantity: quantity,
         );
-        continue;
       }
-
-      final regularPrice =
-          (currentData['sellingPrice'] as num?)?.toDouble() ?? 0;
-      final promoActive = _isPromoCurrentlyActive(currentData);
-      final promoType = promoActive
-          ? (currentData['promoType'] ?? '').toString()
-          : '';
-      final promoPrice = promoActive
-          ? (currentData['promoPrice'] as num?)?.toDouble()
-          : null;
-      final currentPrice =
-          promoActive &&
-              promoType != 'Buy 1 Take 1' &&
-              promoPrice != null &&
-              promoPrice > 0 &&
-              promoPrice < regularPrice
-          ? promoPrice
-          : regularPrice;
-      final savedPrice = (item['price'] as num?)?.toDouble() ?? 0;
-      if (regularPrice <= 0 ||
-          (currentPrice - savedPrice).abs() > 0.001 ||
-          (item['promoActive'] == true) != promoActive ||
-          (promoActive && (item['promoType'] ?? '').toString() != promoType)) {
-        unavailable.add(
-          '${(item['productName'] ?? 'Product')} (price/promo changed; add again)',
+    } catch (error) {
+      if (mounted) {
+        _message(
+          'Unable to verify current product details. Check your connection and retry.',
+          Colors.red,
         );
-        continue;
       }
-
-      restored[productId] = _CartItem(
-        productId: productId,
-        productName: (item['productName'] ?? 'Unknown Product').toString(),
-        barcode: (item['barcode'] ?? '').toString(),
-        unit: (item['unit'] ?? '').toString(),
-        price: (item['price'] as num?)?.toDouble() ?? 0,
-        regularPrice:
-            (item['regularPrice'] as num?)?.toDouble() ??
-            (item['price'] as num?)?.toDouble() ??
-            0,
-        availableStock: currentStock,
-        promoActive: item['promoActive'] == true,
-        promoType: (item['promoType'] ?? '').toString(),
-        promoLabel: (item['promoLabel'] ?? '').toString(),
-        quantity: requestedQuantity,
-      );
+      debugPrint('Unable to resume held transaction: $error');
+      return false;
     }
 
+    if (!mounted) return false;
     if (restored.isEmpty) {
-      _message('No held products can currently be resumed.', Colors.red);
+      _message(
+        unavailable.isEmpty
+            ? 'No held products can currently be resumed.'
+            : 'Cannot resume: ${unavailable.join('; ')}',
+        Colors.red,
+      );
       return false;
+    }
+
+    // Never silently change a customer's agreed total. A cashier reviews
+    // and explicitly accepts current prices/promotions before resuming.
+    if (priceChanges.isNotEmpty || unavailable.isNotEmpty) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Review Held Transaction Changes'),
+          content: SizedBox(
+            width: 460,
+            child: SingleChildScrollView(
+              child: Text(
+                [
+                  if (priceChanges.isNotEmpty) ...[
+                    'Current prices/promotions differ from the held cart:',
+                    ...priceChanges,
+                  ],
+                  if (unavailable.isNotEmpty) ...[
+                    'Unavailable items will not be restored:',
+                    ...unavailable,
+                  ],
+                  'Review the updated cart total and cash received before payment.',
+                ].join('\n'),
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('CANCEL'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('RESUME WITH CURRENT DETAILS'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return false;
     }
 
     final restoredStartedAt =
         _readTimestamp(data['transactionStartedAt']) ??
         _readTimestamp(data['createdAt']) ??
         DateTime.now();
-
     setState(() {
       _cart
         ..clear()
@@ -3898,20 +5695,28 @@ $productLines
       _startDurationTimer();
     });
 
-    await heldDocument.reference.delete();
-
-    if (!mounted) return true;
-
-    if (unavailable.isEmpty) {
-      _message('Held transaction resumed.', Colors.green);
-    } else {
-      _message(
-        'Transaction resumed, but some products were unavailable: '
-        '${unavailable.join(', ')}',
-        Colors.orange,
+    // Delete only after the cart has been restored successfully.
+    try {
+      await heldDocument.reference.delete();
+    } catch (error) {
+      debugPrint(
+        'Held cart resumed but saved record could not be deleted: $error',
       );
+      if (mounted) {
+        _message(
+          'Cart restored. Saved held record could not be removed; do not resume it again.',
+          Colors.orange,
+        );
+      }
+      return true;
     }
-
+    if (!mounted) return true;
+    _message(
+      priceChanges.isNotEmpty
+          ? 'Held transaction resumed with current prices. Review total before payment.'
+          : 'Held transaction resumed.',
+      Colors.green,
+    );
     return true;
   }
 
@@ -4594,8 +6399,20 @@ $productLines
 
       if (!mounted) return;
 
+      final isConnectionError = const <String>{
+        'unavailable',
+        'deadline-exceeded',
+        'network-request-failed',
+      }.contains(error.code);
+
       _message(
-        error.code == 'permission-denied'
+        isConnectionError
+            ? 'Connection Unavailable\n\n'
+                  'Unable to connect to the server. Please check your '
+                  'internet connection.\n\n'
+                  'Before retrying payment, verify the transaction '
+                  'status to avoid duplicate transactions.'
+            : error.code == 'permission-denied'
             ? 'Permission denied. Check the Firestore rules for '
                   'transactions and product stock updates.'
             : 'Unable to complete transaction: '
@@ -4609,9 +6426,24 @@ $productLines
       if (!mounted) return;
 
       final message = error.toString().replaceFirst('Exception: ', '');
+      final errorText = message.toLowerCase();
+      final isConnectionError =
+          errorText.contains('unavailable') ||
+          errorText.contains('connection failed') ||
+          errorText.contains('network') ||
+          errorText.contains('socketexception') ||
+          errorText.contains('failed to fetch');
 
       _message(
-        message.isEmpty ? 'Unable to complete the transaction.' : message,
+        isConnectionError
+            ? 'Connection Unavailable\n\n'
+                  'Unable to connect to the server. Please check your '
+                  'internet connection.\n\n'
+                  'Before retrying payment, verify the transaction '
+                  'status to avoid duplicate transactions.'
+            : message.isEmpty
+            ? 'Unable to complete the transaction.'
+            : message,
         Colors.red,
       );
     } finally {
@@ -4675,39 +6507,81 @@ $productLines
                 _productCategory(document.data()).toLowerCase() ==
                 _selectedCategory.toLowerCase(),
           );
-    return filtered.take(_maxVisibleProducts).toList();
+    // Browsing with an empty search must expose ALL products from the
+    // already-loaded catalog, including those after the first 80 items.
+    // GridView.builder only builds on-screen cards, so scrolling through
+    // the full list does not request more Firestore documents.
+    // Typed/AI searches retain their existing bounded result list.
+    return _query.trim().isEmpty
+        ? filtered.toList()
+        : filtered.take(_maxVisibleProducts).toList();
   }
 
-  Widget _categoryChips(List<String> categories) {
-    return SizedBox(
-      height: 46,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        itemCount: categories.length,
-        separatorBuilder: (context, index) => const SizedBox(width: 8),
-        itemBuilder: (context, index) {
-          final category = categories[index];
-          final selected = _selectedCategory == category;
-          return ChoiceChip(
-            label: Text(category),
-            selected: selected,
-            onSelected: (_) => setState(() => _selectedCategory = category),
-            selectedColor: const Color(0xFFD9EAFE),
-            labelStyle: TextStyle(
-              color: selected
-                  ? const Color(0xFF0D47A1)
-                  : const Color(0xFF48566A),
-              fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
-            ),
-            side: BorderSide(
-              color: selected
-                  ? const Color(0xFF1565C0)
-                  : const Color(0xFFDDE6F1),
-            ),
-            backgroundColor: Colors.white,
-            showCheckmark: false,
-          );
-        },
+  // Compact category dropdown replaces horizontal chips. Uses the existing
+  // in-memory category list and filtering logic (no extra Firestore reads).
+  Widget _categoryDropdown(List<String> categories) {
+    final selectedCategory = categories.contains(_selectedCategory)
+        ? _selectedCategory
+        : 'All';
+
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 360),
+        child: Container(
+          height: 48,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: const Color(0xFFD7E4F6)),
+          ),
+          child: Row(
+            children: [
+              const Icon(
+                Icons.category_outlined,
+                color: Color(0xFF1565C0),
+                size: 20,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: DropdownButtonHideUnderline(
+                  child: DropdownButton<String>(
+                    value: selectedCategory,
+                    isExpanded: true,
+                    menuMaxHeight: 360,
+                    borderRadius: BorderRadius.circular(10),
+                    icon: const Icon(
+                      Icons.keyboard_arrow_down_rounded,
+                      color: Color(0xFF1565C0),
+                    ),
+                    style: const TextStyle(
+                      color: Color(0xFF263238),
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    items: categories.map((category) {
+                      return DropdownMenuItem<String>(
+                        value: category,
+                        child: Text(
+                          category,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      );
+                    }).toList(),
+                    onChanged: (category) {
+                      if (category == null || category == _selectedCategory) {
+                        return;
+                      }
+                      setState(() => _selectedCategory = category);
+                    },
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -4816,6 +6690,16 @@ $productLines
               ),
             );
 
+            // Manual fallback for scanners that emit no barcode characters.
+            final unreadableButton = Tooltip(
+              message: 'Barcode unreadable? Show scanning guidance',
+              child: TextButton.icon(
+                onPressed: _showUnreadableBarcodeGuidance,
+                icon: const Icon(Icons.report_problem_outlined, size: 17),
+                label: const Text('UNREADABLE?'),
+              ),
+            );
+
             final aiButton = SizedBox(
               height: 52,
               child: ElevatedButton.icon(
@@ -4855,6 +6739,11 @@ $productLines
                       Expanded(child: aiButton),
                     ],
                   ),
+                  const SizedBox(height: 4),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: unreadableButton,
+                  ),
                 ],
               );
             }
@@ -4867,7 +6756,9 @@ $productLines
                 const SizedBox(width: 10),
                 scanButton,
                 // Handles the sized box logic used by this module.
-                const SizedBox(width: 10),
+                const SizedBox(width: 8),
+                unreadableButton,
+                const SizedBox(width: 8),
                 aiButton,
               ],
             );
@@ -4939,7 +6830,7 @@ $productLines
           ],
         ],
         const SizedBox(height: 10),
-        _categoryChips(_productCategories),
+        _categoryDropdown(_productCategories),
         // Handles the sized box logic used by this module.
         const SizedBox(height: 12),
         Expanded(
@@ -5065,469 +6956,483 @@ $productLines
           ),
         ],
       ),
-      child: Column(
-        children: [
-          LayoutBuilder(
-            builder: (context, headerConstraints) {
-              final compact = headerConstraints.maxWidth < 360;
+      child: SingleChildScrollView(
+        child: Column(
+          children: [
+            LayoutBuilder(
+              builder: (context, headerConstraints) {
+                final compact = headerConstraints.maxWidth < 360;
 
-              final title = Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    width: 42,
-                    height: 42,
-                    decoration: BoxDecoration(
-                      gradient: const LinearGradient(
-                        colors: [Color(0xFF0D47A1), Color(0xFF1976D2)],
-                      ),
-                      borderRadius: BorderRadius.circular(13),
-                    ),
-                    child: const Icon(
-                      Icons.shopping_cart_outlined,
-                      color: Colors.white,
-                      size: 22,
-                    ),
-                  ),
-                  // Handles the sized box logic used by this module.
-                  const SizedBox(width: 12),
-                  // Handles the flexible logic used by this module.
-                  const Flexible(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'Shopping Cart',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 20,
-                            fontWeight: FontWeight.w900,
-                            color: Color(0xFF172033),
-                          ),
-                        ),
-                        Text(
-                          'Review items before payment',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: Color(0xFF7D8796),
-                            fontSize: 11,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              );
-
-              final timer = _transactionStartedAt == null
-                  ? const SizedBox.shrink()
-                  : Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 6,
-                      ),
+                final title = Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 42,
+                      height: 42,
                       decoration: BoxDecoration(
-                        color: const Color(0xFFEAF2FF),
-                        borderRadius: BorderRadius.circular(16),
+                        gradient: const LinearGradient(
+                          colors: [Color(0xFF0D47A1), Color(0xFF1976D2)],
+                        ),
+                        borderRadius: BorderRadius.circular(13),
                       ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
+                      child: const Icon(
+                        Icons.shopping_cart_outlined,
+                        color: Colors.white,
+                        size: 22,
+                      ),
+                    ),
+                    // Handles the sized box logic used by this module.
+                    const SizedBox(width: 12),
+                    // Handles the flexible logic used by this module.
+                    const Flexible(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          // Handles the icon logic used by this module.
-                          const Icon(
-                            Icons.timer_outlined,
-                            size: 17,
-                            color: Color(0xFF1565C0),
-                          ),
-                          // Handles the sized box logic used by this module.
-                          const SizedBox(width: 5),
                           Text(
-                            _formattedElapsedTime,
-                            style: const TextStyle(
-                              color: Color(0xFF1565C0),
-                              fontWeight: FontWeight.bold,
+                            'Shopping Cart',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 20,
+                              fontWeight: FontWeight.w900,
+                              color: Color(0xFF172033),
+                            ),
+                          ),
+                          Text(
+                            'Review items before payment',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: Color(0xFF7D8796),
+                              fontSize: 11,
                             ),
                           ),
                         ],
                       ),
-                    );
-
-              if (compact) {
-                // Handles the column logic used by this module.
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    title,
-                    if (_transactionStartedAt != null) ...[
-                      // Handles the sized box logic used by this module.
-                      const SizedBox(height: 10),
-                      timer,
-                    ],
+                    ),
                   ],
                 );
-              }
 
-              // Handles the row logic used by this module.
-              return Row(
-                children: [
-                  Expanded(child: title),
-                  if (_transactionStartedAt != null) timer,
-                ],
-              );
-            },
-          ),
-          // Handles the sized box logic used by this module.
-          const SizedBox(height: 16),
-          Expanded(
-            child: _cart.isEmpty
-                ? Center(
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: TweenAnimationBuilder<double>(
-                        duration: const Duration(milliseconds: 500),
-                        tween: Tween(begin: 0.85, end: 1),
-                        curve: Curves.easeOutBack,
-                        builder: (context, value, child) {
-                          return Transform.scale(scale: value, child: child);
-                        },
-                        child: const Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.shopping_cart_checkout_rounded,
-                              size: 48,
-                              color: Color(0xFFB6C4D5),
-                            ),
-                            SizedBox(height: 8),
-                            Text(
-                              'Your cart is empty',
-                              style: TextStyle(
-                                color: Color(0xFF657386),
-                                fontWeight: FontWeight.w700,
-                                fontSize: 15,
-                              ),
-                            ),
-                            SizedBox(height: 3),
-                            Text(
-                              'Select a product to begin.',
-                              style: TextStyle(
-                                color: Color(0xFF9AA5B3),
-                                fontSize: 12,
-                              ),
-                            ),
-                          ],
+                final timer = _transactionStartedAt == null
+                    ? const SizedBox.shrink()
+                    : Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
                         ),
-                      ),
-                    ),
-                  )
-                : ListView.separated(
-                    itemCount: _cart.length,
-                    separatorBuilder: (context, index) =>
-                        const SizedBox(height: 10),
-                    itemBuilder: (context, index) {
-                      final item = _cart.values.elementAt(index);
-
-                      // Handles the container logic used by this module.
-                      return Container(
-                        padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
-                          gradient: const LinearGradient(
-                            colors: [Color(0xFFF8FBFF), Colors.white],
-                          ),
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(color: const Color(0xFFE4ECF5)),
+                          color: const Color(0xFFEAF2FF),
+                          borderRadius: BorderRadius.circular(16),
                         ),
                         child: Row(
+                          mainAxisSize: MainAxisSize.min,
                           children: [
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    item.productName,
-                                    style: const TextStyle(
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                  if (item.promoActive)
-                                    Text(
-                                      item.promoType == 'Buy 1 Take 1'
-                                          ? 'Buy 1 Take 1 • Pay for ${item.chargedQuantity}'
-                                          : '${item.promoLabel.isEmpty ? item.promoType : item.promoLabel} • ₱${item.price.toStringAsFixed(2)}',
-                                      style: const TextStyle(
-                                        color: Colors.green,
-                                        fontSize: 11,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                  if (item.savings > 0)
-                                    Text(
-                                      'Saved ₱${item.savings.toStringAsFixed(2)}',
-                                      style: const TextStyle(
-                                        color: Colors.green,
-                                        fontSize: 11,
-                                      ),
-                                    ),
-                                  Text(
-                                    '₱${item.subtotal.toStringAsFixed(2)}',
-                                    style: const TextStyle(color: Colors.green),
-                                  ),
-                                ],
-                              ),
+                            // Handles the icon logic used by this module.
+                            const Icon(
+                              Icons.timer_outlined,
+                              size: 17,
+                              color: Color(0xFF1565C0),
                             ),
-                            IconButton(
-                              onPressed: () => _decrease(item),
-                              icon: const Icon(
-                                Icons.remove_circle,
-                                color: Colors.red,
-                              ),
-                            ),
-                            _EditableCartQuantity(
-                              key: ValueKey(item.productId),
-                              quantity: item.quantity,
-                              availableStock: item.availableStock,
-                              onChanged: (quantity) =>
-                                  _setCartQuantity(item, quantity),
-                              onInvalid: (message) =>
-                                  _message(message, Colors.orange),
-                            ),
-                            IconButton(
-                              onPressed: () => _increase(item),
-                              icon: const Icon(
-                                Icons.add_circle,
-                                color: Colors.green,
+                            // Handles the sized box logic used by this module.
+                            const SizedBox(width: 5),
+                            Text(
+                              _formattedElapsedTime,
+                              style: const TextStyle(
+                                color: Color(0xFF1565C0),
+                                fontWeight: FontWeight.bold,
                               ),
                             ),
                           ],
                         ),
                       );
-                    },
-                  ),
-          ),
-          // Handles the divider logic used by this module.
-          const Divider(height: 28),
-          if (_totalSavings > 0) ...[
-            Container(
-              width: double.infinity,
-              margin: const EdgeInsets.only(bottom: 12),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              decoration: BoxDecoration(
-                color: Colors.green.withValues(alpha: 0.10),
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: Row(
-                children: [
-                  // Handles the icon logic used by this module.
-                  const Icon(
-                    Icons.savings_outlined,
-                    color: Colors.green,
-                    size: 20,
-                  ),
-                  // Handles the sized box logic used by this module.
-                  const SizedBox(width: 8),
-                  // Handles the expanded logic used by this module.
-                  const Expanded(
-                    child: Text(
-                      'CUSTOMER SAVINGS',
-                      style: TextStyle(
+
+                if (compact) {
+                  // Handles the column logic used by this module.
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      title,
+                      if (_transactionStartedAt != null) ...[
+                        // Handles the sized box logic used by this module.
+                        const SizedBox(height: 10),
+                        timer,
+                      ],
+                    ],
+                  );
+                }
+
+                // Handles the row logic used by this module.
+                return Row(
+                  children: [
+                    Expanded(child: title),
+                    if (_transactionStartedAt != null) timer,
+                  ],
+                );
+              },
+            ),
+            // Handles the sized box logic used by this module.
+            const SizedBox(height: 16),
+            // Keep cart items readable even on shorter laptop screens.
+            // The outer panel scrolls, so checkout controls remain accessible.
+            SizedBox(
+              height: _cart.isEmpty
+                  ? 120
+                  : (_cart.length * 112.0).clamp(165.0, 310.0).toDouble(),
+              child: _cart.isEmpty
+                  ? Center(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: TweenAnimationBuilder<double>(
+                          duration: const Duration(milliseconds: 500),
+                          tween: Tween(begin: 0.85, end: 1),
+                          curve: Curves.easeOutBack,
+                          builder: (context, value, child) {
+                            return Transform.scale(scale: value, child: child);
+                          },
+                          child: const Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.shopping_cart_checkout_rounded,
+                                size: 48,
+                                color: Color(0xFFB6C4D5),
+                              ),
+                              SizedBox(height: 8),
+                              Text(
+                                'Your cart is empty',
+                                style: TextStyle(
+                                  color: Color(0xFF657386),
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 15,
+                                ),
+                              ),
+                              SizedBox(height: 3),
+                              Text(
+                                'Select a product to begin.',
+                                style: TextStyle(
+                                  color: Color(0xFF9AA5B3),
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    )
+                  : ListView.separated(
+                      itemCount: _cart.length,
+                      separatorBuilder: (context, index) =>
+                          const SizedBox(height: 10),
+                      itemBuilder: (context, index) {
+                        final item = _cart.values.elementAt(index);
+
+                        // Handles the container logic used by this module.
+                        return Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            gradient: const LinearGradient(
+                              colors: [Color(0xFFF8FBFF), Colors.white],
+                            ),
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: const Color(0xFFE4ECF5)),
+                          ),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      item.productName,
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                    if (item.promoActive)
+                                      Text(
+                                        item.promoType == 'Buy 1 Take 1'
+                                            ? 'Buy 1 Take 1 • Pay for ${item.chargedQuantity}'
+                                            : '${item.promoLabel.isEmpty ? item.promoType : item.promoLabel} • ₱${item.price.toStringAsFixed(2)}',
+                                        style: const TextStyle(
+                                          color: Colors.green,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    if (item.savings > 0)
+                                      Text(
+                                        'Saved ₱${item.savings.toStringAsFixed(2)}',
+                                        style: const TextStyle(
+                                          color: Colors.green,
+                                          fontSize: 11,
+                                        ),
+                                      ),
+                                    Text(
+                                      '₱${item.subtotal.toStringAsFixed(2)}',
+                                      style: const TextStyle(
+                                        color: Colors.green,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              IconButton(
+                                onPressed: () => _decrease(item),
+                                icon: const Icon(
+                                  Icons.remove_circle,
+                                  color: Colors.red,
+                                ),
+                              ),
+                              _EditableCartQuantity(
+                                key: ValueKey(item.productId),
+                                quantity: item.quantity,
+                                availableStock: item.availableStock,
+                                onChanged: (quantity) =>
+                                    _setCartQuantity(item, quantity),
+                                onInvalid: (message) =>
+                                    _message(message, Colors.orange),
+                              ),
+                              IconButton(
+                                onPressed: () => _increase(item),
+                                icon: const Icon(
+                                  Icons.add_circle,
+                                  color: Colors.green,
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+            ),
+            // Handles the divider logic used by this module.
+            const Divider(height: 28),
+            if (_totalSavings > 0) ...[
+              Container(
+                width: double.infinity,
+                margin: const EdgeInsets.only(bottom: 12),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: Colors.green.withValues(alpha: 0.10),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Row(
+                  children: [
+                    // Handles the icon logic used by this module.
+                    const Icon(
+                      Icons.savings_outlined,
+                      color: Colors.green,
+                      size: 20,
+                    ),
+                    // Handles the sized box logic used by this module.
+                    const SizedBox(width: 8),
+                    // Handles the expanded logic used by this module.
+                    const Expanded(
+                      child: Text(
+                        'CUSTOMER SAVINGS',
+                        style: TextStyle(
+                          color: Colors.green,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                    Text(
+                      '₱${_totalSavings.toStringAsFixed(2)}',
+                      style: const TextStyle(
                         color: Colors.green,
                         fontWeight: FontWeight.bold,
                       ),
                     ),
+                  ],
+                ),
+              ),
+            ],
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+              decoration: BoxDecoration(
+                gradient: const LinearGradient(
+                  colors: [Color(0xFFEAF3FF), Color(0xFFF5F9FF)],
+                ),
+                borderRadius: BorderRadius.circular(15),
+                border: Border.all(color: const Color(0xFFD7E7FA)),
+              ),
+              child: Row(
+                children: [
+                  // Handles the expanded logic used by this module.
+                  const Expanded(
+                    child: Text(
+                      'TOTAL AMOUNT',
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: Color(0xFF53657C),
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 0.5,
+                      ),
+                    ),
                   ),
-                  Text(
-                    '₱${_totalSavings.toStringAsFixed(2)}',
-                    style: const TextStyle(
-                      color: Colors.green,
-                      fontWeight: FontWeight.bold,
+                  TweenAnimationBuilder<double>(
+                    key: ValueKey<double>(_total),
+                    duration: const Duration(milliseconds: 320),
+                    tween: Tween(begin: 0.92, end: 1),
+                    curve: Curves.easeOutBack,
+                    builder: (context, value, child) {
+                      return Transform.scale(scale: value, child: child);
+                    },
+                    child: Text(
+                      '₱${_total.toStringAsFixed(2)}',
+                      style: const TextStyle(
+                        fontSize: 24,
+                        color: Color(0xFF0F8A4B),
+                        fontWeight: FontWeight.w900,
+                      ),
                     ),
                   ),
                 ],
               ),
             ),
-          ],
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-            decoration: BoxDecoration(
-              gradient: const LinearGradient(
-                colors: [Color(0xFFEAF3FF), Color(0xFFF5F9FF)],
+            // Handles the sized box logic used by this module.
+            const SizedBox(height: 16),
+            TextField(
+              controller: _cashController,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
               ),
-              borderRadius: BorderRadius.circular(15),
-              border: Border.all(color: const Color(0xFFD7E7FA)),
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                labelText: 'Cash Received',
+                prefixIcon: const Icon(
+                  Icons.payments_outlined,
+                  color: Color(0xFF1565C0),
+                ),
+                filled: true,
+                fillColor: const Color(0xFFF7FAFE),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: const BorderSide(color: Color(0xFFDDE6F1)),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: const BorderSide(
+                    color: Color(0xFF1565C0),
+                    width: 2,
+                  ),
+                ),
+              ),
             ),
-            child: Row(
+            // Handles the sized box logic used by this module.
+            const SizedBox(height: 14),
+            Row(
               children: [
                 // Handles the expanded logic used by this module.
                 const Expanded(
                   child: Text(
-                    'TOTAL AMOUNT',
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: Color(0xFF53657C),
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 0.5,
-                    ),
+                    'Change',
+                    style: TextStyle(fontWeight: FontWeight.bold),
                   ),
                 ),
-                TweenAnimationBuilder<double>(
-                  key: ValueKey<double>(_total),
-                  duration: const Duration(milliseconds: 320),
-                  tween: Tween(begin: 0.92, end: 1),
-                  curve: Curves.easeOutBack,
-                  builder: (context, value, child) {
-                    return Transform.scale(scale: value, child: child);
-                  },
-                  child: Text(
-                    '₱${_total.toStringAsFixed(2)}',
-                    style: const TextStyle(
-                      fontSize: 24,
-                      color: Color(0xFF0F8A4B),
-                      fontWeight: FontWeight.w900,
-                    ),
+                Text(
+                  '₱${_change.toStringAsFixed(2)}',
+                  style: const TextStyle(
+                    fontSize: 19,
+                    color: Color(0xFF1565C0),
+                    fontWeight: FontWeight.bold,
                   ),
                 ),
               ],
             ),
-          ),
-          // Handles the sized box logic used by this module.
-          const SizedBox(height: 16),
-          TextField(
-            controller: _cashController,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            onChanged: (_) => setState(() {}),
-            decoration: InputDecoration(
-              labelText: 'Cash Received',
-              prefixIcon: const Icon(
-                Icons.payments_outlined,
-                color: Color(0xFF1565C0),
-              ),
-              filled: true,
-              fillColor: const Color(0xFFF7FAFE),
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(14),
-              ),
-              enabledBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(14),
-                borderSide: const BorderSide(color: Color(0xFFDDE6F1)),
-              ),
-              focusedBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(14),
-                borderSide: const BorderSide(
-                  color: Color(0xFF1565C0),
-                  width: 2,
-                ),
-              ),
-            ),
-          ),
-          // Handles the sized box logic used by this module.
-          const SizedBox(height: 14),
-          Row(
-            children: [
-              // Handles the expanded logic used by this module.
-              const Expanded(
-                child: Text(
-                  'Change',
-                  style: TextStyle(fontWeight: FontWeight.bold),
-                ),
-              ),
-              Text(
-                '₱${_change.toStringAsFixed(2)}',
-                style: const TextStyle(
-                  fontSize: 19,
-                  color: Color(0xFF1565C0),
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ],
-          ),
-          // Handles the sized box logic used by this module.
-          const SizedBox(height: 18),
-          LayoutBuilder(
-            builder: (context, actionConstraints) {
-              final stackButtons = actionConstraints.maxWidth < 340;
+            // Handles the sized box logic used by this module.
+            const SizedBox(height: 18),
+            LayoutBuilder(
+              builder: (context, actionConstraints) {
+                final stackButtons = actionConstraints.maxWidth < 340;
 
-              final holdButton = SizedBox(
-                height: 46,
-                child: OutlinedButton.icon(
-                  onPressed: _processing ? null : _holdTransaction,
-                  icon: const Icon(Icons.pause_circle_outline, size: 19),
-                  label: const Text('HOLD', maxLines: 1, softWrap: false),
-                ),
-              );
+                final holdButton = SizedBox(
+                  height: 46,
+                  child: OutlinedButton.icon(
+                    onPressed: _processing ? null : _holdTransaction,
+                    icon: const Icon(Icons.pause_circle_outline, size: 19),
+                    label: const Text('HOLD', maxLines: 1, softWrap: false),
+                  ),
+                );
 
-              final resumeButton = SizedBox(
-                height: 46,
-                child: OutlinedButton.icon(
-                  onPressed: _processing
-                      ? null
-                      : () => _showHeldTransactions(products),
-                  icon: const Icon(Icons.restore_outlined, size: 19),
-                  label: const Text('RESUME', maxLines: 1, softWrap: false),
-                ),
-              );
+                final resumeButton = SizedBox(
+                  height: 46,
+                  child: OutlinedButton.icon(
+                    onPressed: _processing
+                        ? null
+                        : () => _showHeldTransactions(products),
+                    icon: const Icon(Icons.restore_outlined, size: 19),
+                    label: const Text('RESUME', maxLines: 1, softWrap: false),
+                  ),
+                );
 
-              if (stackButtons) {
-                // Handles the column logic used by this module.
-                return Column(
+                if (stackButtons) {
+                  // Handles the column logic used by this module.
+                  return Column(
+                    children: [
+                      SizedBox(width: double.infinity, child: holdButton),
+                      // Handles the sized box logic used by this module.
+                      const SizedBox(height: 8),
+                      SizedBox(width: double.infinity, child: resumeButton),
+                    ],
+                  );
+                }
+
+                // Handles the row logic used by this module.
+                return Row(
                   children: [
-                    SizedBox(width: double.infinity, child: holdButton),
+                    Expanded(child: holdButton),
                     // Handles the sized box logic used by this module.
-                    const SizedBox(height: 8),
-                    SizedBox(width: double.infinity, child: resumeButton),
+                    const SizedBox(width: 10),
+                    Expanded(child: resumeButton),
                   ],
                 );
-              }
-
-              // Handles the row logic used by this module.
-              return Row(
-                children: [
-                  Expanded(child: holdButton),
-                  // Handles the sized box logic used by this module.
-                  const SizedBox(width: 10),
-                  Expanded(child: resumeButton),
-                ],
-              );
-            },
-          ),
-          // Handles the sized box logic used by this module.
-          const SizedBox(height: 10),
-          SizedBox(
-            width: double.infinity,
-            height: 52,
-            child: ElevatedButton.icon(
-              onPressed: _processing ? null : _payNow,
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF1565C0),
-                foregroundColor: Colors.white,
-                disabledBackgroundColor: const Color(0xFF9DB7D4),
-                elevation: 0,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(15),
+              },
+            ),
+            // Handles the sized box logic used by this module.
+            const SizedBox(height: 10),
+            SizedBox(
+              width: double.infinity,
+              height: 52,
+              child: ElevatedButton.icon(
+                onPressed: _processing ? null : _payNow,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF1565C0),
+                  foregroundColor: Colors.white,
+                  disabledBackgroundColor: const Color(0xFF9DB7D4),
+                  elevation: 0,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(15),
+                  ),
                 ),
-              ),
-              icon: _processing
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: Colors.white,
-                      ),
-                    )
-                  : const Icon(Icons.payment_rounded),
-              label: Text(
-                _processing ? 'PROCESSING...' : 'PAY NOW',
-                style: const TextStyle(
-                  fontWeight: FontWeight.w900,
-                  letterSpacing: 0.5,
+                icon: _processing
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
+                    : const Icon(Icons.payment_rounded),
+                label: Text(
+                  _processing ? 'PROCESSING...' : 'PAY NOW',
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w900,
+                    letterSpacing: 0.5,
+                  ),
                 ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -5827,6 +7732,7 @@ $productLines
 
   @override
   void dispose() {
+    _dismissPriorityAlert();
     _hardwareScanTimer?.cancel();
     _textSearchTimer?.cancel();
     _durationTimer?.cancel();
