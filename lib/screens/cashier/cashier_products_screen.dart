@@ -96,11 +96,36 @@ class _CashierProductsScreenState extends State<CashierProductsScreen> {
     return searchable.contains(_searchQuery);
   }
 
+  // The printed expiry date is valid through the end of that day,
+  // matching the POS sale-blocking rule. Missing dates are not expired.
+  DateTime? _expirationDate(Map<String, dynamic> data) {
+    final value = data['expirationDate'];
+    if (value is Timestamp) return value.toDate();
+    if (value is DateTime) return value;
+    if (value is String) return DateTime.tryParse(value.trim());
+    return null;
+  }
+
+  bool _isExpired(Map<String, dynamic> data) {
+    final date = _expirationDate(data);
+    if (date == null) return false;
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final expiryDay = DateTime(date.year, date.month, date.day);
+    return expiryDay.isBefore(today);
+  }
+
+  String _formattedExpiry(DateTime date) =>
+      '${date.month.toString().padLeft(2, '0')}/'
+      '${date.day.toString().padLeft(2, '0')}/${date.year}';
+
   // Checks whether the current value satisfies the matches filter rule used by this module.
   bool _matchesFilter(Map<String, dynamic> data) {
     final stock = (data['stock'] as num?)?.toInt() ?? 0;
 
     switch (_selectedFilter) {
+      case 'Expired Products':
+        return _isExpired(data);
       case 'Available':
         return stock > 10;
       case 'Low Stock':
@@ -309,6 +334,7 @@ class _CashierProductsScreenState extends State<CashierProductsScreen> {
                       _filterChip('Available'),
                       _filterChip('Low Stock'),
                       _filterChip('Out of Stock'),
+                      _filterChip('Expired Products'),
                     ],
                   ),
                 ],
@@ -349,7 +375,11 @@ class _CashierProductsScreenState extends State<CashierProductsScreen> {
                           final price =
                               (data['sellingPrice'] as num?)?.toDouble() ?? 0;
 
-                          final stockColor = _stockColor(stock);
+                          final isExpired = _isExpired(data);
+                          final expiryDate = _expirationDate(data);
+                          final stockColor = isExpired
+                              ? Colors.red
+                              : _stockColor(stock);
 
                           // Handles the container logic used by this module.
                           return Container(
@@ -396,7 +426,9 @@ class _CashierProductsScreenState extends State<CashierProductsScreen> {
                                         borderRadius: BorderRadius.circular(20),
                                       ),
                                       child: Text(
-                                        _stockLabel(stock),
+                                        isExpired
+                                            ? 'Expired'
+                                            : _stockLabel(stock),
                                         style: TextStyle(
                                           color: stockColor,
                                           fontSize: 12,
@@ -445,6 +477,19 @@ class _CashierProductsScreenState extends State<CashierProductsScreen> {
                                     fontSize: 12,
                                   ),
                                 ),
+                                if (isExpired && expiryDate != null) ...[
+                                  const SizedBox(height: 5),
+                                  Text(
+                                    'Expired on ${_formattedExpiry(expiryDate)} · Not for sale',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: Colors.red,
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ],
                                 // Handles the spacer logic used by this module.
                                 const Spacer(),
                                 Row(

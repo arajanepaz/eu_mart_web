@@ -223,6 +223,30 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     return null;
   }
 
+  // POS-only expiration visibility. Expired products remain in the loaded
+  // catalog for barcode detection and inventory administration, but are never
+  // offered as sellable POS search results.
+  bool _isExpiredForPos(Map<String, dynamic> data) {
+    final expiry = _productExpirationDate(data);
+    if (expiry == null) return false;
+    final now = DateTime.now();
+    return DateTime(
+      expiry.year,
+      expiry.month,
+      expiry.day,
+    ).isBefore(DateTime(now.year, now.month, now.day));
+  }
+
+  void _notifyExpiredPosProduct(Map<String, dynamic> data) {
+    final name = (data['productName'] ?? 'This product').toString();
+    _showPriorityAlert(
+      title: 'PRODUCT EXPIRED',
+      message: '$name is expired and cannot be sold. Check Inventory.',
+      backgroundColor: const Color(0xFFB91C1C),
+      icon: Icons.event_busy_rounded,
+    );
+  }
+
   // Adds a validated active product to the cart while enforcing available-stock and promo rules.
   void _addProduct(QueryDocumentSnapshot<Map<String, dynamic>> document) {
     final data = document.data();
@@ -409,6 +433,16 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
 
     if (exactBarcodeMatches.length == 1) {
       final product = exactBarcodeMatches.first;
+      if (_isExpiredForPos(product.data())) {
+        if (!mounted || generation != _searchGeneration) return;
+        setState(() {
+          _query = barcodeKey;
+          _scannedBarcodeProductId = null;
+          _visibleProducts = [];
+        });
+        _notifyExpiredPosProduct(product.data());
+        return;
+      }
 
       if (mounted) {
         setState(() {
@@ -451,6 +485,18 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     // similarly spelled items from another brand/category via fuzzy matching.
     // This in-memory pass is cheap and adds no Firestore reads.
     final searchText = _normalizeSearchText(normalized);
+    final expiredExactMatch = _activeProducts.where((product) {
+      final data = product.data();
+      return _isExpiredForPos(data) &&
+          _normalizeSearchText(data['productName']) ==
+              _normalizeSearchText(normalized);
+    }).toList();
+    if (expiredExactMatch.isNotEmpty) {
+      if (!mounted || generation != _searchGeneration) return;
+      setState(() => _visibleProducts = []);
+      _notifyExpiredPosProduct(expiredExactMatch.first.data());
+      return;
+    }
 
     // MSG is often called vetsin/betsin in Filipino. Search product facts,
     // not the broad Seasonings category, and preserve exact Ajinomoto brand
@@ -897,6 +943,16 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     _lastHardwareBarcode = barcode.toLowerCase();
     _lastHardwareScanAt = now;
     final product = matches.single;
+    if (_isExpiredForPos(product.data())) {
+      setState(() {
+        _query = barcode.toLowerCase();
+        _scannedBarcodeProductId = null;
+        _visibleProducts = [];
+        _aiMatchedProductIds.clear();
+      });
+      _notifyExpiredPosProduct(product.data());
+      return;
+    }
 
     // The lookup uses the in-memory product map; no network round trip.
     setState(() {
@@ -4087,7 +4143,9 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
       // contradicts the cashier's explicit product type or package size.
       final ids = productIds.where((id) {
         final document = _productsById[id];
-        return document != null && _aiProductFitsClues(document.data(), query);
+        return document != null &&
+            !_isExpiredForPos(document.data()) &&
+            _aiProductFitsClues(document.data(), query);
       }).toList();
       setState(() {
         _aiMatchedProductIds
@@ -4739,7 +4797,16 @@ $productLines
                   _productsByBarcode[barcode.toLowerCase()] ?? const [];
               if (!dialogContext.mounted) return;
 
-              if (matches.length == 1) {
+              if (matches.length == 1 &&
+                  _isExpiredForPos(matches.single.data())) {
+                setDialogState(() {
+                  lookupMessage =
+                      '${(matches.single.data()['productName'] ?? 'This product')} is expired and cannot be sold.';
+                  lookedUpProduct = null;
+                  processing = false;
+                });
+                unawaited(scannerController.stop().catchError((_) {}));
+              } else if (matches.length == 1) {
                 // Stop camera detection so the displayed product stays stable
                 // while the customer decides whether to buy it.
                 setDialogState(() {
@@ -6607,19 +6674,24 @@ $productLines
   List<QueryDocumentSnapshot<Map<String, dynamic>>> _categoryFilteredProducts(
     List<QueryDocumentSnapshot<Map<String, dynamic>>> searchResults,
   ) {
+    // Expired SKUs are hidden from POS browsing and search, including
+    // scanned product cards; the barcode handler still shows a warning.
+    final sellableResults = searchResults
+        .where((document) => !_isExpiredForPos(document.data()))
+        .toList();
     // An exact scanned barcode remains visible regardless of category.
-    if (_scannedBarcodeProductId != null) return searchResults;
+    if (_scannedBarcodeProductId != null) return sellableResults;
 
     // For category browsing, filter the whole active catalog BEFORE the
     // display limit; otherwise products beyond the first 80 are hidden.
-    final source = _query.trim().isEmpty ? _activeProducts : searchResults;
-    final filtered = _selectedCategory == 'All'
-        ? source
-        : source.where(
-            (document) =>
-                _productCategory(document.data()).toLowerCase() ==
-                _selectedCategory.toLowerCase(),
-          );
+    final source = _query.trim().isEmpty ? _activeProducts : sellableResults;
+    final filtered = source.where(
+      (document) =>
+          !_isExpiredForPos(document.data()) &&
+          (_selectedCategory == 'All' ||
+              _productCategory(document.data()).toLowerCase() ==
+                  _selectedCategory.toLowerCase()),
+    );
     // Browsing with an empty search must expose ALL products from the
     // already-loaded catalog, including those after the first 80 items.
     // GridView.builder only builds on-screen cards, so scrolling through
@@ -6973,7 +7045,8 @@ $productLines
                       final id = _recentScannedProductIds[index];
                       final document = _productsById[id];
 
-                      if (document == null) {
+                      if (document == null ||
+                          _isExpiredForPos(document.data())) {
                         return const SizedBox.shrink();
                       }
 
