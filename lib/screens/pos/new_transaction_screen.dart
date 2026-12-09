@@ -1653,9 +1653,113 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
             _containsSearchPhrase(identity, 'absolute'));
   }
 
+  // Narrow Filipino exclusion: "inumin na hindi softdrinks" must show
+  // actual non-soda beverages, never soda or non-drink grocery products.
+  // Shared by both search modes and every AI result/fallback path.
+  bool _asksForDrinksExceptSoftdrinks(String query) {
+    final q = _normalizeSearchText(query);
+    final asksDrink =
+        _containsSearchPhrase(q, 'inumin') ||
+        _containsSearchPhrase(q, 'beverage') ||
+        _containsSearchPhrase(q, 'beverages') ||
+        _containsSearchPhrase(q, 'drink') ||
+        _containsSearchPhrase(q, 'drinks');
+    final excludes = RegExp(
+      r'\b(hindi|di|not|except|excluding|without|walang|bukod sa)\b',
+    ).hasMatch(q);
+    final soda = <String>[
+      'softdrinks',
+      'softdrink',
+      'soft drinks',
+      'soda',
+    ].any((term) => _containsSearchPhrase(q, term));
+    return asksDrink && excludes && soda;
+  }
+
+  bool _matchesDrinksExceptSoftdrinks(Map<String, dynamic> data) {
+    final name = _normalizeSearchText(data['productName']);
+    final brand = _normalizeSearchText(data['brand']);
+    final category = _normalizeSearchText(data['category']);
+    final identity = '$name $brand';
+    if (!_aiIsDrinkForBeverageQuery(data)) return false;
+
+    // "Baking soda" is not a drink; "soda" by itself must never identify
+    // a soft drink. The negative filter also excludes pantry soda products.
+    if (_containsSearchPhrase(name, 'baking soda') ||
+        _containsSearchPhrase(name, 'bicarbonate') ||
+        _containsSearchPhrase(category, 'baking') ||
+        _containsSearchPhrase(category, 'seasonings'))
+      return false;
+
+    const softDrinkTypes = <String>[
+      'softdrinks',
+      'softdrink',
+      'soft drinks',
+      'cola',
+      'coca cola',
+      'coke',
+      'pepsi',
+      'sprite',
+      '7up',
+      '7 up',
+      'royal',
+      'mountain dew',
+      'rc cola',
+      'mirinda',
+      'sarsi',
+      'sparkling soda',
+      'carbonated soft drink',
+    ];
+    if (softDrinkTypes.any(
+      (term) =>
+          _containsSearchPhrase(identity, term) ||
+          _containsSearchPhrase(category, term),
+    ))
+      return false;
+
+    // Require a recognizable drink type in the catalog; broad "Beverages"
+    // alone can be an inaccurate imported category (e.g. baking soda).
+    const drinkTypes = <String>[
+      'water',
+      'drinking water',
+      'mineral water',
+      'distilled water',
+      'purified water',
+      'juice',
+      'fruit drink',
+      'iced tea',
+      'ice tea',
+      'tea',
+      'coffee',
+      'milk',
+      'milk tea',
+      'chocolate drink',
+      'cocoa drink',
+      'energy drink',
+      'sports drink',
+      'electrolyte drink',
+      'zesto',
+      'c2',
+      'yakult',
+      'gatorade',
+      'pocari',
+      'vitamilk',
+      'delight',
+      'calamansi drink',
+    ];
+    return drinkTypes.any(
+      (term) =>
+          _containsSearchPhrase(identity, term) ||
+          _containsSearchPhrase(category, term),
+    );
+  }
+
   // Single catalog relevance gate, reused by Regular and AI search paths.
   // These are recommendations from actual catalog facts, not inferred stock.
   bool _matchesSharedIntent(Map<String, dynamic> data, String query) {
+    if (_asksForDrinksExceptSoftdrinks(query)) {
+      return _matchesDrinksExceptSoftdrinks(data);
+    }
     if (_normalizeSearchText(query) == 'malaking tubig') {
       return _matchesLargePlainWater(data);
     }
@@ -2633,6 +2737,7 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     if (group == null) return 0;
 
     if (!_matchesSharedIntent(data, rawQuery)) return 0;
+    if (_asksForDrinksExceptSoftdrinks(rawQuery)) return 125;
     // A strictly verified large-water match does not need an additional
     // broad category-word match (some SKUs list only the water brand).
     if (query == 'malaking tubig') return 125;
@@ -3619,6 +3724,9 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
   // AI-only constraints: catalog facts are checked before/after Gemini.
   // Standard product search, scanner and checkout are not affected.
   bool _aiProductFitsClues(Map<String, dynamic> data, String rawQuery) {
+    if (_asksForDrinksExceptSoftdrinks(rawQuery) &&
+        !_matchesDrinksExceptSoftdrinks(data))
+      return false;
     final query = _normalizeSearchText(rawQuery);
     final rawLowerQuery = rawQuery.toLowerCase();
 
@@ -6778,251 +6886,271 @@ $productLines
   ) {
     final displayedProducts = _categoryFilteredProducts(products);
     // Handles the column logic used by this module.
-    return Column(
-      children: [
-        LayoutBuilder(
-          builder: (context, toolbarConstraints) {
-            final isMobile = toolbarConstraints.maxWidth < 900;
+    return CustomScrollView(
+      key: const PageStorageKey<String>('pos-products-scroll'),
+      primary: false,
+      slivers: [
+        SliverToBoxAdapter(
+          child: Column(
+            children: [
+              LayoutBuilder(
+                builder: (context, toolbarConstraints) {
+                  final isMobile = toolbarConstraints.maxWidth < 900;
 
-            final searchField = TextField(
-              controller: _searchController,
-              focusNode: _searchFocusNode,
-              onChanged: (value) =>
-                  _onHardwareSearchChanged(value, allProducts),
-              onSubmitted: (value) async {
-                _textSearchTimer?.cancel();
-                _searchGeneration++;
-                final normalized = value.trim();
-                if (normalized.isEmpty) return;
+                  final searchField = TextField(
+                    controller: _searchController,
+                    focusNode: _searchFocusNode,
+                    onChanged: (value) =>
+                        _onHardwareSearchChanged(value, allProducts),
+                    onSubmitted: (value) async {
+                      _textSearchTimer?.cancel();
+                      _searchGeneration++;
+                      final normalized = value.trim();
+                      if (normalized.isEmpty) return;
 
-                final exactBarcodeMatches =
-                    _productsByBarcode[normalized.toLowerCase()] ?? const [];
+                      final exactBarcodeMatches =
+                          _productsByBarcode[normalized.toLowerCase()] ??
+                          const [];
 
-                if (exactBarcodeMatches.length == 1) {
-                  _commitHardwareBarcode(normalized);
-                  return;
-                }
+                      if (exactBarcodeMatches.length == 1) {
+                        _commitHardwareBarcode(normalized);
+                        return;
+                      }
 
-                if (exactBarcodeMatches.length > 1) {
-                  _message(
-                    'Barcode $normalized is assigned to multiple products. Please fix the duplicate barcode.',
-                    Colors.red,
-                  );
-                  return;
-                }
+                      if (exactBarcodeMatches.length > 1) {
+                        _message(
+                          'Barcode $normalized is assigned to multiple products. Please fix the duplicate barcode.',
+                          Colors.red,
+                        );
+                        return;
+                      }
 
-                // Runs AI-assisted product retrieval after local candidate ranking.
-                // Only validated Firestore product IDs are accepted so AI cannot create products outside the store catalog.
-                await _runAiSearch(allProducts);
-                _focusSearchBar();
-              },
-              decoration: InputDecoration(
-                hintText: isMobile
-                    ? 'Search product or scan barcode'
-                    : 'Search product name or description, or scan a barcode',
-                prefixIcon: const Icon(Icons.search),
-                suffixIcon: _query.isEmpty
-                    ? null
-                    : IconButton(
-                        onPressed: () {
-                          _hardwareScanTimer?.cancel();
-                          _textSearchTimer?.cancel();
-                          _searchGeneration++;
-                          _searchController.clear();
-                          setState(() {
-                            _query = '';
-                            _scannedBarcodeProductId = null;
-                            _aiMatchedProductIds.clear();
-                            _aiSearchMessage = '';
-                            _aiResponseTimeMs = null;
-                          });
-                        },
-                        icon: const Icon(Icons.clear),
+                      // Runs AI-assisted product retrieval after local candidate ranking.
+                      // Only validated Firestore product IDs are accepted so AI cannot create products outside the store catalog.
+                      await _runAiSearch(allProducts);
+                      _focusSearchBar();
+                    },
+                    decoration: InputDecoration(
+                      hintText: isMobile
+                          ? 'Search product or scan barcode'
+                          : 'Search product name or description, or scan a barcode',
+                      prefixIcon: const Icon(Icons.search),
+                      suffixIcon: _query.isEmpty
+                          ? null
+                          : IconButton(
+                              onPressed: () {
+                                _hardwareScanTimer?.cancel();
+                                _textSearchTimer?.cancel();
+                                _searchGeneration++;
+                                _searchController.clear();
+                                setState(() {
+                                  _query = '';
+                                  _scannedBarcodeProductId = null;
+                                  _aiMatchedProductIds.clear();
+                                  _aiSearchMessage = '';
+                                  _aiResponseTimeMs = null;
+                                });
+                              },
+                              icon: const Icon(Icons.clear),
+                            ),
+                      filled: true,
+                      fillColor: Colors.white,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 17,
                       ),
-                filled: true,
-                fillColor: Colors.white,
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 17,
-                ),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(16),
-                  borderSide: const BorderSide(color: Color(0xFFDDE6F1)),
-                ),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(16),
-                  borderSide: const BorderSide(color: Color(0xFFDDE6F1)),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(16),
-                  borderSide: const BorderSide(
-                    color: Color(0xFF1565C0),
-                    width: 2,
-                  ),
-                ),
-              ),
-            );
-
-            final scanButton = SizedBox(
-              height: 52,
-              child: OutlinedButton.icon(
-                onPressed: () => _openPosBarcodeScanner(allProducts),
-                icon: const Icon(Icons.qr_code_scanner),
-                label: const FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Text('SCAN BARCODE', maxLines: 1, softWrap: false),
-                ),
-              ),
-            );
-
-            // Manual fallback for scanners that emit no barcode characters.
-            final unreadableButton = Tooltip(
-              message: 'Barcode unreadable? Show scanning guidance',
-              child: TextButton.icon(
-                onPressed: _showUnreadableBarcodeGuidance,
-                icon: const Icon(Icons.report_problem_outlined, size: 17),
-                label: const Text('UNREADABLE?'),
-              ),
-            );
-
-            final aiButton = SizedBox(
-              height: 52,
-              child: ElevatedButton.icon(
-                onPressed: _aiSearching
-                    ? null
-                    : () => _runAiSearch(allProducts),
-                icon: _aiSearching
-                    ? const SizedBox(
-                        width: 17,
-                        height: 17,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.auto_awesome),
-                label: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Text(
-                    _aiSearching ? 'SEARCHING...' : 'AI SEARCH',
-                    maxLines: 1,
-                    softWrap: false,
-                  ),
-                ),
-              ),
-            );
-
-            if (isMobile) {
-              // Handles the column logic used by this module.
-              return Column(
-                children: [
-                  searchField,
-                  // Handles the sized box logic used by this module.
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(child: scanButton),
-                      // Handles the sized box logic used by this module.
-                      const SizedBox(width: 8),
-                      Expanded(child: aiButton),
-                    ],
-                  ),
-                  const SizedBox(height: 4),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: unreadableButton,
-                  ),
-                ],
-              );
-            }
-
-            // Handles the row logic used by this module.
-            return Row(
-              children: [
-                Expanded(child: searchField),
-                // Handles the sized box logic used by this module.
-                const SizedBox(width: 10),
-                scanButton,
-                // Handles the sized box logic used by this module.
-                const SizedBox(width: 8),
-                unreadableButton,
-                const SizedBox(width: 8),
-                aiButton,
-              ],
-            );
-          },
-        ),
-        if (_aiSearchMessage.isNotEmpty) ...[
-          // Handles the sized box logic used by this module.
-          const SizedBox(height: 8),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Text(
-              _aiSearchMessage,
-              style: const TextStyle(
-                color: Color(0xFF1565C0),
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ),
-          if (_aiResponseTimeMs != null) ...[
-            // Handles the sized box logic used by this module.
-            const SizedBox(height: 4),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: Text(
-                'AI Response Time: '
-                '${(_aiResponseTimeMs! / 1000).toStringAsFixed(2)} seconds',
-                style: const TextStyle(color: Colors.grey, fontSize: 12),
-              ),
-            ),
-          ],
-          if (_aiMatchedProductIds.isNotEmpty) ...[
-            const SizedBox(height: 6),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: const Color(0xFFF2F6FD),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: const Color(0xFFD7E4F6)),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'Why these products may match',
-                    style: TextStyle(
-                      fontWeight: FontWeight.w700,
-                      fontSize: 12,
-                      color: Color(0xFF1565C0),
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  for (final id in _aiMatchedProductIds.take(3))
-                    if (_productsById[id] != null)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 3),
-                        child: Text(
-                          '${_productsById[id]!.data()['productName'] ?? 'Product'}: '
-                          '${_aiCatalogMatchReason(_productsById[id]!.data(), _query)}',
-                          style: const TextStyle(
-                            color: Color(0xFF46576D),
-                            fontSize: 11,
-                          ),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(16),
+                        borderSide: const BorderSide(color: Color(0xFFDDE6F1)),
+                      ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(16),
+                        borderSide: const BorderSide(color: Color(0xFFDDE6F1)),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(16),
+                        borderSide: const BorderSide(
+                          color: Color(0xFF1565C0),
+                          width: 2,
                         ),
                       ),
-                ],
+                    ),
+                  );
+
+                  final scanButton = SizedBox(
+                    height: 52,
+                    child: OutlinedButton.icon(
+                      onPressed: () => _openPosBarcodeScanner(allProducts),
+                      icon: const Icon(Icons.qr_code_scanner),
+                      label: const FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          'SCAN BARCODE',
+                          maxLines: 1,
+                          softWrap: false,
+                        ),
+                      ),
+                    ),
+                  );
+
+                  // Manual fallback for scanners that emit no barcode characters.
+                  final unreadableButton = Tooltip(
+                    message: 'Barcode unreadable? Show scanning guidance',
+                    child: TextButton.icon(
+                      onPressed: _showUnreadableBarcodeGuidance,
+                      icon: const Icon(Icons.report_problem_outlined, size: 17),
+                      label: const Text('UNREADABLE?'),
+                    ),
+                  );
+
+                  final aiButton = SizedBox(
+                    height: 52,
+                    child: ElevatedButton.icon(
+                      onPressed: _aiSearching
+                          ? null
+                          : () => _runAiSearch(allProducts),
+                      icon: _aiSearching
+                          ? const SizedBox(
+                              width: 17,
+                              height: 17,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.auto_awesome),
+                      label: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          _aiSearching ? 'SEARCHING...' : 'AI SEARCH',
+                          maxLines: 1,
+                          softWrap: false,
+                        ),
+                      ),
+                    ),
+                  );
+
+                  if (isMobile) {
+                    // Handles the column logic used by this module.
+                    return Column(
+                      children: [
+                        searchField,
+                        // Handles the sized box logic used by this module.
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            Expanded(child: scanButton),
+                            // Handles the sized box logic used by this module.
+                            const SizedBox(width: 8),
+                            Expanded(child: aiButton),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: unreadableButton,
+                        ),
+                      ],
+                    );
+                  }
+
+                  // Handles the row logic used by this module.
+                  return Row(
+                    children: [
+                      Expanded(child: searchField),
+                      // Handles the sized box logic used by this module.
+                      const SizedBox(width: 10),
+                      scanButton,
+                      // Handles the sized box logic used by this module.
+                      const SizedBox(width: 8),
+                      unreadableButton,
+                      const SizedBox(width: 8),
+                      aiButton,
+                    ],
+                  );
+                },
               ),
-            ),
-          ],
-        ],
-        const SizedBox(height: 10),
-        _categoryDropdown(_productCategories),
-        // Handles the sized box logic used by this module.
-        const SizedBox(height: 12),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (_query.isEmpty && _recentScannedProductIds.isNotEmpty) ...[
+              if (_aiSearchMessage.isNotEmpty) ...[
+                // Handles the sized box logic used by this module.
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    _aiSearchMessage,
+                    style: const TextStyle(
+                      color: Color(0xFF1565C0),
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                if (_aiResponseTimeMs != null) ...[
+                  // Handles the sized box logic used by this module.
+                  const SizedBox(height: 4),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      'AI Response Time: '
+                      '${(_aiResponseTimeMs! / 1000).toStringAsFixed(2)} seconds',
+                      style: const TextStyle(color: Colors.grey, fontSize: 12),
+                    ),
+                  ),
+                ],
+                if (_aiMatchedProductIds.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  // Keep the product grid visible on shorter desktop screens.
+                  // Detailed relevance explanations remain available on demand.
+                  Container(
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF2F6FD),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: const Color(0xFFD7E4F6)),
+                    ),
+                    child: ExpansionTile(
+                      key: ValueKey(_query),
+                      initiallyExpanded: false,
+                      tilePadding: const EdgeInsets.symmetric(horizontal: 10),
+                      childrenPadding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+                      dense: true,
+                      visualDensity: VisualDensity.compact,
+                      title: const Text(
+                        'Why these products may match (show details)',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 12,
+                          color: Color(0xFF1565C0),
+                        ),
+                      ),
+                      children: [
+                        for (final id in _aiMatchedProductIds.take(3))
+                          if (_productsById[id] != null)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 3),
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: Text(
+                                  '${_productsById[id]!.data()['productName'] ?? 'Product'}: '
+                                  '${_aiCatalogMatchReason(_productsById[id]!.data(), _query)}',
+                                  style: const TextStyle(
+                                    color: Color(0xFF46576D),
+                                    fontSize: 11,
+                                  ),
+                                ),
+                              ),
+                            ),
+                      ],
+                    ),
+                  ),
+                ],
+              ],
+              const SizedBox(height: 10),
+              _categoryDropdown(_productCategories),
+              // Handles the sized box logic used by this module.
+              const SizedBox(height: 12),
+            ],
+          ),
+        ),
+        if (_query.isEmpty && _recentScannedProductIds.isNotEmpty)
+          SliverToBoxAdapter(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
                 // Handles the text logic used by this module.
                 const Text(
                   'Recently scanned',
@@ -7074,47 +7202,39 @@ $productLines
                 // Handles the sized box logic used by this module.
                 const SizedBox(height: 16),
               ],
-              Expanded(
-                child: displayedProducts.isEmpty
-                    ? const Center(child: Text('No matching products found.'))
-                    : GridView.builder(
-                        itemCount: displayedProducts.length,
-                        gridDelegate:
-                            // Handles the sliver grid delegate with max cross axis extent logic used by this module.
-                            const SliverGridDelegateWithMaxCrossAxisExtent(
-                              maxCrossAxisExtent: 280,
-                              mainAxisExtent: 180,
-                              crossAxisSpacing: 14,
-                              mainAxisSpacing: 14,
-                            ),
-                        itemBuilder: (context, index) {
-                          final document = displayedProducts[index];
-                          final data = document.data();
-                          final name =
-                              (data['productName'] ?? 'Unknown Product')
-                                  .toString();
-                          final price =
-                              (data['sellingPrice'] as num?)?.toDouble() ?? 0;
-                          final stock = (data['stock'] as num?)?.toInt() ?? 0;
-
-                          // Handles the pos product card logic used by this module.
-                          return _PosProductCard(
-                            name: name,
-                            price: price,
-                            stock: stock,
-                            highlighted: _aiMatchedProductIds.contains(
-                              document.id,
-                            ),
-                            onTap: stock > 0
-                                ? () => _addProduct(document)
-                                : null,
-                          );
-                        },
-                      ),
-              ),
-            ],
+            ),
           ),
-        ),
+        if (displayedProducts.isEmpty)
+          const SliverFillRemaining(
+            hasScrollBody: false,
+            child: Center(child: Text('No matching products found.')),
+          )
+        else
+          SliverGrid(
+            gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+              maxCrossAxisExtent: 280,
+              mainAxisExtent: 190,
+              crossAxisSpacing: 14,
+              mainAxisSpacing: 14,
+            ),
+            delegate: SliverChildBuilderDelegate((context, index) {
+              final document = displayedProducts[index];
+              final data = document.data();
+              final name = (data['productName'] ?? 'Unknown Product')
+                  .toString();
+              final price = (data['sellingPrice'] as num?)?.toDouble() ?? 0;
+              final stock = (data['stock'] as num?)?.toInt() ?? 0;
+
+              return _PosProductCard(
+                name: name,
+                price: price,
+                stock: stock,
+                highlighted: _aiMatchedProductIds.contains(document.id),
+                onTap: stock > 0 ? () => _addProduct(document) : null,
+              );
+            }, childCount: displayedProducts.length),
+          ),
+        const SliverToBoxAdapter(child: SizedBox(height: 14)),
       ],
     );
   }
