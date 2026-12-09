@@ -69,7 +69,10 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
   // Cache validated AI results only for the current POS product snapshot.
   // Cache entries are cleared whenever the catalog is reloaded.
   final Map<String, List<String>> _aiSearchCache = <String, List<String>>{};
-  static const int _maxAiCandidates = 24;
+  // Smaller prompts reduce model input and processing overhead.
+  static const int _maxAiCandidates = 10;
+  // Never leave the cashier waiting indefinitely for an external AI service.
+  static const Duration _aiRequestTimeout = Duration(seconds: 12);
   static const int _maxAiCachedQueries = 30;
 
   // Recently scanned products stay visible below the search bar.
@@ -1524,9 +1527,82 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     return null;
   }
 
+  // Narrow correction for the exact descriptive query "malaking tubig".
+  // Only large plain drinking water with a recorded volume can match.
+  // Other product searches and size rules are intentionally unchanged.
+  bool _matchesLargePlainWater(Map<String, dynamic> data) {
+    final name = _normalizeSearchText(data['productName']);
+    final brand = _normalizeSearchText(data['brand']);
+    final category = _normalizeSearchText(data['category']);
+    if (name.isEmpty) return false;
+
+    final volume = _productVolumeMl(data);
+    if (volume == null || volume < 1000) return false;
+
+    final identity = '$name $brand';
+    const unrelatedDrinks = <String>[
+      'softdrink',
+      'softdrinks',
+      'soda',
+      'cola',
+      '7up',
+      '7 up',
+      'sprite',
+      'pepsi',
+      'royal',
+      'c2',
+      'iced tea',
+      'ice tea',
+      'tea',
+      'juice',
+      'beer',
+      'non alcoholic',
+      'energy drink',
+      'sports drink',
+      'flavored water',
+      'flavoured water',
+      'sparkling water',
+      'tonic water',
+      'soda water',
+    ];
+    if (unrelatedDrinks.any(
+      (term) =>
+          _containsSearchPhrase(identity, term) ||
+          _containsSearchPhrase(category, term),
+    ))
+      return false;
+
+    const waterTypes = <String>[
+      'drinking water',
+      'distilled water',
+      'mineral water',
+      'purified water',
+      'bottled water',
+      'spring water',
+      'water',
+      'tubig',
+    ];
+    if (waterTypes.any((term) => _containsSearchPhrase(name, term))) {
+      return true;
+    }
+    // Some imported SKUs omit "water" in their name (e.g. Wilkins 1.5L).
+    // Require a water-specific category AND matching brand to avoid letting
+    // unrelated beverages through a broad department label.
+    final waterCategory = waterTypes.any(
+      (term) => _containsSearchPhrase(category, term),
+    );
+    return waterCategory &&
+        ((brand.isNotEmpty && _containsSearchPhrase(name, brand)) ||
+            _containsSearchPhrase(identity, 'wilkins') ||
+            _containsSearchPhrase(identity, 'absolute'));
+  }
+
   // Single catalog relevance gate, reused by Regular and AI search paths.
   // These are recommendations from actual catalog facts, not inferred stock.
   bool _matchesSharedIntent(Map<String, dynamic> data, String query) {
+    if (_normalizeSearchText(query) == 'malaking tubig') {
+      return _matchesLargePlainWater(data);
+    }
     final group = _requestedCategory(query);
     if (group == null) return true;
     return _matchesVerifiedSearchGroup(data, group) &&
@@ -2501,6 +2577,9 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
     if (group == null) return 0;
 
     if (!_matchesSharedIntent(data, rawQuery)) return 0;
+    // A strictly verified large-water match does not need an additional
+    // broad category-word match (some SKUs list only the water brand).
+    if (query == 'malaking tubig') return 125;
 
     // Shared by Regular and AI search: descriptive drink requests must not
     // score rubbing alcohol, sanitizers or other non-beverage catalog items.
@@ -4150,6 +4229,39 @@ class _NewTransactionScreenState extends State<NewTransactionScreen> {
               .toList()
             ..sort((a, b) => b.score.compareTo(a.score));
 
+      // Fast path for clearly recognized product categories / descriptive sizes.
+      // Products have ALREADY passed _aiProductFitsClues via candidate ranking;
+      // do not call Gemini merely to return known, catalog-verified categories.
+      // Do not use this shortcut for named variants, budgets, exclusions, or
+      // explicit numerical measurements which need further interpretation.
+      final recognizedGroup = _requestedCategory(normalizedQuery);
+      final needsModelDisambiguation =
+          _aiExtractMeasurement(query) != null ||
+          RegExp(
+            r'\b(below|under|less|maximum|budget|hindi|not|except|excluding|without|walang|ayoko|specific|exact|pesos|peso|php)\b',
+          ).hasMatch(normalizedQuery);
+      if (recognizedGroup != null &&
+          !needsModelDisambiguation &&
+          rankedCandidates.isNotEmpty) {
+        final matching = rankedCandidates
+            .where(
+              (entry) =>
+                  _aiIntentScore(entry.document.data(), query) > 0 &&
+                  _aiProductFitsClues(entry.document.data(), query),
+            )
+            .take(_maxVisibleProducts)
+            .map((entry) => entry.document.id)
+            .toList();
+        if (matching.isNotEmpty) {
+          showMatches(
+            matching,
+            'Showing ${matching.length} catalog-verified product(s) '
+            '(instant local-assisted search; no Gemini request).',
+          );
+          return;
+        }
+      }
+
       // A unique, well-supported local candidate does not need Gemini.
       // This helps common descriptive searches without returning a guessed item:
       // require a genuine product-name/brand clue and strong catalog ranking.
@@ -4264,9 +4376,9 @@ $productLines
 ''';
 
       final stopwatch = Stopwatch()..start();
-      final response = await model.generateContent(<Content>[
-        Content.text(prompt),
-      ]);
+      final response = await model
+          .generateContent(<Content>[Content.text(prompt)])
+          .timeout(_aiRequestTimeout);
       stopwatch.stop();
       final aiResponseTimeMs = stopwatch.elapsedMilliseconds;
       debugPrint(
@@ -4377,7 +4489,8 @@ $productLines
           errorText.contains('high demand') ||
           errorText.contains('internal') ||
           errorText.contains('unavailable') ||
-          errorText.contains('temporarily');
+          errorText.contains('temporarily') ||
+          error is TimeoutException;
 
       // Keep the existing standard-search fallback, with scores computed
       // only once rather than repeatedly during sorting and filtering.
@@ -4404,14 +4517,14 @@ $productLines
         if (localMatches.isNotEmpty) {
           _visibleProducts = localMatches;
           _aiSearchMessage = isTemporaryAiIssue
-              ? 'AI Search is temporarily unavailable. '
+              ? 'AI Search is temporarily unavailable or timed out. '
                     'Showing possible matches using standard search.'
               : 'AI Search is unavailable. '
                     'Showing possible matches using standard search.';
         } else {
           _aiSearchMessage = isTemporaryAiIssue
-              ? 'AI Search is temporarily unavailable due to high demand. '
-                    'Please try again later or use standard product search.'
+              ? 'AI Search is temporarily unavailable or timed out. '
+                    'Please use standard product search.'
               : 'AI Search is currently unavailable. '
                     'Please use standard product search and try again later.';
         }
